@@ -2221,6 +2221,7 @@ mod snapshot_tests {
     ) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(format!("/Filmati/{name}")),
             relative_path: name.to_string(),
             name: name.to_string(),
@@ -3464,6 +3465,7 @@ mod small_snapshot_tests {
         ) -> VideoInfo {
             VideoInfo {
                 hdr: false,
+                modified: None,
                 path: PathBuf::from(format!("/Media/Movies/{folder}/{name}")),
                 relative_path: format!("{folder}/{name}"),
                 name: name.to_string(),

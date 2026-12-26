@@ -382,6 +382,17 @@ pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
 pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
     let modified = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
     let source_time = modified(source);
+    // `film.mp4` and `film.mkv` with one date: whose result is it? Nobody can
+    // say, and calling an original converted when it is not is the worse error.
+    let twin = |extension: &&str| {
+        let other = source.with_extension(extension);
+        !extension_of(source).eq_ignore_ascii_case(extension)
+            && other.is_file()
+            && modified(&other) == source_time
+    };
+    if ["mkv", "mp4", "webm"].iter().any(twin) {
+        return None;
+    }
     ["mkv", "mp4"].iter().find_map(|extension| {
         (0..)
             .map(|counter| output_name(source, output_dir, counter, extension))
@@ -393,7 +404,7 @@ pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
                     (Some(a), Some(b)) => a
                         .duration_since(b)
                         .or_else(|_| b.duration_since(a))
-                        .is_ok_and(|gap| gap.as_secs() <= 2),
+                        .is_ok_and(|gap| gap <= std::time::Duration::from_secs(2)),
                     _ => false,
                 };
                 filled && same_date()
@@ -426,8 +437,13 @@ pub fn allocate_output_path(
     }
     Ok((0..)
         .map(|counter| output_name(source, destination_dir, counter, container))
-        .find(|candidate| !candidate.exists())
+        .find(|candidate| !taken(candidate))
         .expect("a free name"))
+}
+
+/// Whether a name is in use, also by a link that leads nowhere.
+fn taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// Whether the application can put a conversion in the place of this file.
@@ -452,19 +468,19 @@ pub fn allocate_partial_path(source: &Path, folder: &Path, container: &str) -> P
             let id = format!("-{:x}{now:x}{counter:x}", std::process::id());
             partial_name(source, folder, container, &id)
         })
-        .find(|candidate| !candidate.exists())
+        .find(|candidate| !taken(candidate))
         .expect("a free name")
 }
 
-/// The temporary name without what makes it unique, for the preview.
+/// The temporary name; the preview shows it without `id`, what makes it
+/// unique. Only the start of the original's name is in it, to recognise a
+/// leftover: the whole of a long one would not fit in the 255 bytes that file
+/// systems allow.
 pub fn partial_name(source: &Path, folder: &Path, container: &str, id: &str) -> PathBuf {
-    let mut name = source
-        .file_stem()
-        .unwrap_or(OsStr::new("video"))
-        .to_os_string();
-    name.push(crate::scanner::PARTIAL_MARK);
-    name.push(format!("{id}.{container}"));
-    folder.join(name)
+    let stem = source.file_stem().unwrap_or(OsStr::new("video"));
+    let start: String = stem.to_string_lossy().chars().take(40).collect();
+    let mark = crate::scanner::PARTIAL_MARK;
+    folder.join(format!("{}{mark}{id}.{container}", start.trim_end()))
 }
 
 /// Give `from` the name `to` as well, and fail when something has it already:
@@ -480,9 +496,20 @@ pub(crate) fn link_or_move(from: &Path, to: &Path) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(to)?;
-    std::fs::rename(from, to).inspect_err(|_| {
-        let _ = std::fs::remove_file(to);
-    })
+    let Err(error) = std::fs::rename(from, to) else {
+        return Ok(());
+    };
+    // A network share can do the move and lose the answer. Look at what is
+    // there, and delete nothing but the empty file made above.
+    let size = |path: &Path| path.symlink_metadata().map(|data| data.len());
+    match (size(from), size(to)) {
+        (Ok(_), Ok(0)) => {
+            let _ = std::fs::remove_file(to);
+            Err(error)
+        }
+        (Err(gone), Ok(1..)) if gone.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    }
 }
 
 /// Give a finished conversion its final name, without ever overwriting.
@@ -492,6 +519,7 @@ pub fn finish_output(
     folder: &Path,
     container: &str,
 ) -> Result<PathBuf, String> {
+    let mut tries = 0;
     loop {
         let destination = allocate_output_path(source, folder, container)?;
         match link_or_move(partial, &destination) {
@@ -500,7 +528,9 @@ pub fn finish_output(
                 return Ok(destination);
             }
             // Taken a moment ago: the next free name.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                tries += 1;
+            }
             Err(error) => return Err(error.to_string()),
         }
     }
@@ -732,12 +762,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_keeps_its_name() {
+        let directory = std::env::temp_dir().join(format!("foto-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let link = directory.join("one.h265.mkv");
+        std::os::unix::fs::symlink(directory.join("nowhere"), &link).unwrap();
+        let partial = directory.join("partial");
+        std::fs::write(&partial, b"x").unwrap();
+        let done = finish_output(&partial, Path::new("/one.mkv"), &directory, "mkv").unwrap();
+        assert!(done.ends_with("one (1).h265.mkv") && done.is_file());
+        assert!(link.is_symlink() && !partial.exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[test]
     fn a_partial_name_never_looks_like_a_result() {
         let source = Path::new("/videos/Tramonto.mkv");
         let partial = allocate_partial_path(source, Path::new("/out"), "mp4");
         let text = partial.to_string_lossy().into_owned();
         assert!(text.contains("Tramonto.h265.partial-") && text.ends_with(".mp4"));
+        let long = PathBuf::from("/videos").join("è".repeat(125) + ".mkv");
+        let name = allocate_partial_path(&long, Path::new("/out"), "mkv");
+        assert!(name.file_name().unwrap().len() < 200);
         let other = allocate_partial_path(source, Path::new("/out"), "mp4");
         assert_ne!(partial, other, "two conversions never share a name");
         assert!(can_replace(source) && can_replace(Path::new("/a.MP4")));
@@ -955,6 +1004,11 @@ mod tests {
         let other = directory.join("One/S01E01.mp4");
         write(&other, b"x", 3_000_000);
         assert_eq!(existing_output(&other, &out), None);
+        // With the same date, too, nobody can say whose result it is.
+        write(&other, b"x", 1_000_000);
+        assert_eq!(existing_output(&other, &out), None);
+        assert_eq!(existing_output(&one, &out), None);
+        write(&other, b"x", 3_000_000);
         // Also in the folder next to the original.
         let own = directory.join("One/Fotogramma-H265");
         write(&own.join("S01E01.h265.mkv"), b"video", 1_000_000);
@@ -978,6 +1032,7 @@ mod tests {
             height: Some(1080),
             error: None,
             hdr: false,
+            modified: None,
         }
     }
 

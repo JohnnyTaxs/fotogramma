@@ -39,6 +39,8 @@ pub struct StreamInfo {
     pub filename: String,
     pub mimetype: String,
     pub timecode: String,
+    /// The samples of an MP4 track, when the file says it.
+    pub samples: Option<u64>,
     /// Hash of the codec's private data; for an attachment, of its content.
     pub extradata_hash: String,
 }
@@ -54,7 +56,7 @@ pub fn read_streams(
     command
         .args(["-v", "error", "-show_data_hash", "md5", "-show_entries"])
         .arg(
-            "stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,extradata_hash\
+            "stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,nb_frames,extradata_hash\
              :stream_disposition=attached_pic:stream_tags=filename,mimetype,timecode",
         )
         .args(["-of", "json"])
@@ -138,6 +140,7 @@ pub fn parse_streams(json: &str) -> Result<Vec<StreamInfo>, String> {
                 filename: tag_value("filename"),
                 mimetype: tag_value("mimetype"),
                 timecode: tag_value("timecode"),
+                samples: text(stream.get("nb_frames")).parse().ok(),
                 extradata_hash: text(stream.get("extradata_hash")),
             }
         })
@@ -335,7 +338,9 @@ impl StreamPlan {
                 )),
             }
         }
-        // FFmpeg writes one timecode again, that of the main video.
+        // FFmpeg writes one timecode again, that of the main video, and only
+        // where it starts: a track that jumps on the way has more samples.
+        let jumps = |stream: &StreamInfo| stream.tag == "tmcd" && stream.samples != Some(1);
         let mut timecodes: Vec<Vec<u32>> = streams
             .iter()
             .filter(|stream| stream.tag == "tmcd" || Some(stream.index) == main.map(|m| m.index))
@@ -344,9 +349,9 @@ impl StreamPlan {
             .collect();
         timecodes.sort();
         timecodes.dedup();
-        if timecodes.len() > 1 {
+        if timecodes.len() > 1 || streams.iter().any(jumps) {
             plan.lost
-                .push(tr_str("altre tracce di timecode", "further timecode tracks").to_string());
+                .push(tr_str("parte del timecode", "part of the timecode").to_string());
         }
         if text_converted {
             plan.notes.push(
@@ -485,6 +490,7 @@ mod tests {
             filename: String::new(),
             mimetype: String::new(),
             timecode: String::new(),
+            samples: None,
             extradata_hash: String::new(),
         }
     }
@@ -495,7 +501,7 @@ mod tests {
             {"index":0,"codec_name":"h264","codec_type":"video","codec_tag_string":"avc1","pix_fmt":"yuv420p","disposition":{"attached_pic":0}},
             {"index":1,"codec_name":"mov_text","codec_type":"subtitle","codec_tag_string":"tx3g"},
             {"index":2,"codec_name":"bin_data","codec_type":"data","codec_tag_string":"text"},
-            {"index":3,"codec_type":"data","codec_tag_string":"tmcd"},
+            {"index":3,"codec_type":"data","codec_tag_string":"tmcd","nb_frames":"1"},
             {"index":4,"codec_name":"bin_data","codec_type":"data","codec_tag_string":"gpmd"},
             {"index":5,"codec_name":"png","codec_type":"video","disposition":{"attached_pic":1},"tags":{"FILENAME":"poster.png"}}
         ]}"#;
@@ -524,6 +530,10 @@ mod tests {
         let mp4 = StreamPlan::new(&streams, "mp4", "yuv420p10le");
         assert!(mp4.lost.is_empty());
         assert_eq!(mp4.copied(AudioMode::Copy), [1, 4, 5]);
+        // A timecode that jumps on the way: only its start is written again.
+        let jumping = json.replace(r#""nb_frames":"1""#, r#""nb_frames":"2""#);
+        let plan = StreamPlan::new(&parse_streams(&jumping).unwrap(), "mp4", "yuv420p10le");
+        assert_eq!(plan.lost.len(), 1);
     }
 
     #[test]

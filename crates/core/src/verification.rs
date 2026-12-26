@@ -417,12 +417,20 @@ fn decode_everything(
     let _ = reader.join();
     let log = error_reader.join().unwrap_or_default();
     let status = status.map_err(|error| failed(&error.to_string()))?;
-    let first = log.iter().find(|line| !line.trim().is_empty());
+    let first = log
+        .iter()
+        .find(|line| !line.trim().is_empty() && !same_time_twice(line));
     match (status.success(), first) {
         (true, None) => Ok(frames),
         (_, Some(line)) => Err(failed(line.trim())),
         (false, None) => Err(failed(tr_str("errore sconosciuto", "unknown error"))),
     }
+}
+
+/// Two frames with one time, as some originals have, are a complaint of the
+/// `null` output of the check, not of the decoder. The frames are counted.
+fn same_time_twice(line: &str) -> bool {
+    line.starts_with("[null @") && line.contains("non monotonically increasing dts")
 }
 
 /// Everything a process writes to its log, up to a limit: a badly damaged
@@ -632,6 +640,16 @@ pub fn replace_verified_output(
                         ),
                     ),
                 }
+            } else if !source.exists() {
+                // A network share that no longer answers, most likely.
+                (
+                    false,
+                    crate::tr!(
+                        "{error}. L’originale non si trova: cercalo come {}",
+                        "{error}. The original cannot be found: look for it as {}",
+                        backup.display()
+                    ),
+                )
             } else {
                 (
                     false,
@@ -664,6 +682,7 @@ mod tests {
     fn video(path: &Path) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: path.to_path_buf(),
             relative_path: "one.mkv".into(),
             name: "one.mkv".into(),

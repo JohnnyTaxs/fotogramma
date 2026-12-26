@@ -90,6 +90,7 @@ impl ScanCache {
         }
         let mut video = entry.video.clone();
         inner.seen.insert(key);
+        video.modified = UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos));
         video.relative_path = relative_path(file, root);
         video.folder = crate::scanner::folder_of(&video.relative_path);
         Some(video)
@@ -180,6 +181,7 @@ mod tests {
         let relative = relative_path(path, root);
         VideoInfo {
             hdr: false,
+            modified: None,
             path: crate::scanner::absolute_path(path),
             folder: crate::scanner::folder_of(&relative),
             relative_path: relative,

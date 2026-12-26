@@ -403,14 +403,16 @@ fn run_conversion(
         // What the scan said may be old by now, above all in a resumed queue.
         let before = FileStamp::of(&video.path);
         let folder = video.path.parent().unwrap_or(&video.path);
-        let video = &match probe_video(&video.path, folder, &ffprobe, Some(&cancel)) {
-            Ok(now) if now.error.is_none() => VideoInfo {
+        let now = probe_video(&video.path, folder, &ffprobe, Some(&cancel)).ok();
+        let video = &match &now {
+            Some(now) => VideoInfo {
                 // More bits never do harm.
                 hdr: video.hdr || now.hdr,
                 duration: now.duration,
+                error: now.error.clone(),
                 ..video.clone()
             },
-            _ => video.clone(),
+            None => video.clone(),
         };
         let job = Job {
             ffmpeg: &ffmpeg,
@@ -561,17 +563,25 @@ impl Job<'_> {
         let source = self.video.path.as_path();
         // Taken before the first read: it has to be the same file at the end.
         let before = self.before;
-        if let (Some(scanned), Some(now)) = (self.video.size, before) {
-            // Queued hours ago, or before the application was closed.
-            if scanned != now.size {
-                return Err(Stop::Failed(
-                    tr_str(
-                        "Il file è cambiato dopo l’analisi: analizza di nuovo la libreria",
-                        "The file changed after the scan: scan the library again",
-                    )
-                    .to_string(),
-                ));
-            }
+        self.check_cancelled()?;
+        if let Some(error) = &self.video.error {
+            return Err(Stop::Failed(error.clone()));
+        }
+        // Queued hours ago, or before the application was closed: it has to be
+        // the file the user chose. A queue of an older version has no date.
+        let known = self.video.size.is_some() && self.video.modified.is_some();
+        let same = before.is_some_and(|now| {
+            self.video.size.is_none_or(|size| size == now.size)
+                && (self.video.modified.is_none() || self.video.modified == now.modified)
+        });
+        if !same || (self.replace_original && !known) {
+            return Err(Stop::Failed(
+                tr_str(
+                    "Il file è cambiato dopo l’analisi, o non si può dire: analizza di nuovo la libreria",
+                    "The file changed after the scan, or it cannot be told: scan the library again",
+                )
+                .to_string(),
+            ));
         }
         let original_size = before.map(|stamp| stamp.size);
         if self.replace_original {

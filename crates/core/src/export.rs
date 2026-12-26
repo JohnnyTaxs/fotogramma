@@ -223,6 +223,7 @@ mod tests {
     fn video(path: &str, codec: &str, size: u64, duration: f64) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(path),
             relative_path: "a.mkv".into(),
             name: "a.mkv".into(),

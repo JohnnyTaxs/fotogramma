@@ -406,7 +406,8 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
     if staging.symlink_metadata().is_ok() {
         return Err(already_there(&staging));
     }
-    fs::create_dir(&staging).map_err(|error| {
+    let made = fs::create_dir(&staging).and_then(|()| fs::write(staging.join(STAGING_MARK), ""));
+    made.map_err(|error| {
         tr!(
             "La cartella di installazione non è scrivibile ({error}). Scarica la nuova versione a mano.",
             "The install folder is not writable ({error}). Download the new version by hand."
@@ -490,15 +491,26 @@ fn already_there(path: &Path) -> String {
     )
 }
 
+/// Written into the staging folder by the application that makes it: a folder
+/// without it is someone else's, whatever its name.
+const STAGING_MARK: &str = ".fotogramma-staging";
+
 /// Remove the staging folder, if it holds nothing but the application's own.
 fn clear_staging(target: &InstallTarget, staging: &Path) {
-    let own = [target.staged_name(), "swap.sh", "__MACOSX", ".DS_Store"];
+    let own = [
+        target.staged_name(),
+        STAGING_MARK,
+        "swap.sh",
+        "__MACOSX",
+        ".DS_Store",
+    ];
+    let marked = staging.join(STAGING_MARK).is_file();
     let only_own = fs::read_dir(staging).is_ok_and(|entries| {
         entries
             .flatten()
             .all(|entry| own.iter().any(|name| entry.file_name() == *name))
     });
-    if only_own && !staging.is_symlink() {
+    if marked && only_own && !staging.is_symlink() {
         let _ = fs::remove_dir_all(staging);
     }
 }
@@ -516,8 +528,7 @@ pub fn clean_staging(target: &InstallTarget) {
         return;
     }
     if cfg!(target_os = "macos") {
-        // An application bundle holds nothing but the application.
-        if old.join("Contents/MacOS").is_dir() && target.path.join("Contents/MacOS").is_dir() {
+        if is_bundle(&old) && is_bundle(&target.path) {
             let _ = fs::remove_dir_all(old);
         }
     } else if !old.join(UNFINISHED).exists() {
@@ -530,6 +541,17 @@ pub fn clean_staging(target: &InstallTarget) {
         }
         remove_empty_folders(&old);
     }
+}
+
+/// Whether a folder is a macOS copy of the application and nothing else. The
+/// same rule is in `SWAP_SCRIPT`.
+fn is_bundle(path: &Path) -> bool {
+    let only_contents = fs::read_dir(path).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .all(|entry| entry.file_name() == "Contents")
+    });
+    only_contents && path.join("Contents/MacOS/fotogramma").is_file()
 }
 
 /// The list of its own files that a Linux or Windows package carries.
@@ -621,12 +643,12 @@ const SWAP_SCRIPT: &str = r#"#!/bin/sh
 while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
 old="$2.fotogramma-old"
 swap() {
-  # An earlier swap that failed half way: that copy is the only one.
-  if [ ! -e "$1" ]; then mv "$old" "$1" || return; fi
   if [ -e "$old" ] || [ -L "$old" ]; then
-    # Only an old copy of the application may go.
-    if [ -L "$old" ] || [ ! -d "$old/Contents/MacOS" ]; then return; fi
-    rm -rf "$old" || return
+    # Only an old copy of the application may be moved or deleted.
+    if [ -L "$old" ] || [ ! -f "$old/Contents/MacOS/fotogramma" ]; then return; fi
+    if [ "$(ls -A "$old")" != "Contents" ]; then return; fi
+    # An earlier swap that failed half way: that copy is the only one.
+    if [ ! -e "$1" ]; then mv "$old" "$1" || return; else rm -rf "$old" || return; fi
   fi
   mv "$1" "$old" || return
   if mv "$2" "$1"; then rm -rf "$old"; else mv "$old" "$1"; fi
@@ -1285,7 +1307,9 @@ mod tests {
         for root in [&installed, &old] {
             fs::create_dir_all(root.join(program).parent().unwrap()).unwrap();
             fs::write(root.join(program), "x").unwrap();
-            fs::write(root.join(FILE_LIST), format!("{program}\n{FILE_LIST}\n")).unwrap();
+            if !mac {
+                fs::write(root.join(FILE_LIST), format!("{program}\n{FILE_LIST}\n")).unwrap();
+            }
         }
         let target = InstallTarget {
             path: installed.clone(),
@@ -1300,9 +1324,12 @@ mod tests {
             fs::create_dir_all(folder).unwrap();
             fs::write(folder.join("film.mkv"), "mine").unwrap();
         }
+        fs::create_dir_all(staging.join(target.staged_name())).unwrap();
+        let inside = staging.join(target.staged_name()).join("film.mkv");
+        fs::rename(staging.join("film.mkv"), &inside).unwrap();
         clean_staging(&target);
         assert!(old.join("film.mkv").exists());
-        assert!(staging.join("film.mkv").exists());
+        assert!(inside.exists());
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1329,6 +1356,40 @@ mod tests {
     #[test]
     fn the_helper_arguments_are_checked() {
         assert_eq!(run_apply_update(&["1".to_string()]), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_swap_script_leaves_a_folder_that_is_not_its_own() {
+        let directory = scratch("swap-foreign");
+        let installed = directory.join("Fotogramma.app");
+        let old = old_copy(&installed);
+        for foreign in ["film.mkv", "Contents/MacOS/film.mkv"] {
+            for present in [false, true] {
+                let _ = fs::remove_dir_all(&directory);
+                let staging = directory.join(".fotogramma-update");
+                let staged = staging.join("Fotogramma.app");
+                fs::create_dir_all(&staged).unwrap();
+                if present {
+                    fs::create_dir_all(&installed).unwrap();
+                }
+                let mine = old.join(foreign);
+                fs::create_dir_all(mine.parent().unwrap()).unwrap();
+                fs::write(&mine, "mine").unwrap();
+                let target = InstallTarget {
+                    path: installed.clone(),
+                };
+                spawn_swap(&target, &staged, 999_999, false).unwrap();
+                for _ in 0..100 {
+                    if !staging.exists() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
+            }
+        }
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[cfg(target_os = "macos")]

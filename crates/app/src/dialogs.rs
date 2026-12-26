@@ -2895,6 +2895,7 @@ mod tests {
     fn video(path: &str) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(path),
             relative_path: "a.mkv".into(),
             name: "a.mkv".into(),

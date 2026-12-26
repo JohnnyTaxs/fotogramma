@@ -156,6 +156,7 @@ def verify_cli(artifact: Path) -> None:
         raise RuntimeError(f"fotogramma-cli --version failed: {version.stdout} {version.stderr}")
     # Real files, so that FFmpeg's libraries are loaded and the clips read.
     fixtures = ROOT / "crates" / "core" / "tests" / "fixtures"
+    clips = [item for item in fixtures.iterdir() if item.suffix in (".mkv", ".mp4")]
     scan = subprocess.run(
         [str(cli), "scan", str(fixtures), "--no-cache", "-q"],
         capture_output=True,
@@ -163,7 +164,7 @@ def verify_cli(artifact: Path) -> None:
         encoding="utf-8",
         env=environment,
     )
-    if scan.returncode != 0 or len(scan.stdout.splitlines()) != 2:
+    if scan.returncode != 0 or len(scan.stdout.splitlines()) != len(clips):
         raise RuntimeError(f"fotogramma-cli scan failed with the bundled tools: {scan.stdout} {scan.stderr}")
 
 

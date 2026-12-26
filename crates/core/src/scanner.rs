@@ -90,6 +90,16 @@ pub struct VideoInfo {
     /// HDR10 or HLG: a 10-bit pipeline is needed to keep it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hdr: bool,
+    /// The date of the file when it was read: with the size, it tells later
+    /// whether it is still the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// The date of a file, if it can be stored: not one before 1970.
+fn modified_of(path: &Path) -> Option<std::time::SystemTime> {
+    let time = fs::metadata(path).ok()?.modified().ok()?;
+    (time >= std::time::UNIX_EPOCH).then_some(time)
 }
 
 fn is_false(value: &bool) -> bool {
@@ -406,6 +416,7 @@ fn error_video(path: &Path, root: &Path, message: String, size: Option<u64>) -> 
     let relative = relative_path(path, root);
     VideoInfo {
         hdr: false,
+        modified: modified_of(path),
         path: absolute(path),
         relative_path: relative.clone(),
         name: file_name(path),
@@ -522,6 +533,7 @@ pub fn probe_video(
     cancel: Option<&AtomicBool>,
 ) -> Result<VideoInfo, ProbeError> {
     let size = fs::metadata(file_path).ok().map(|metadata| metadata.len());
+    let modified = modified_of(file_path);
     if is_cancelled(cancel) {
         return Err(ProbeError::Cancelled);
     }
@@ -636,6 +648,7 @@ pub fn probe_video(
 
     Ok(VideoInfo {
         hdr,
+        modified,
         path: absolute(file_path),
         relative_path: relative.clone(),
         name: file_name(file_path),
@@ -831,6 +844,7 @@ mod tests {
     fn reclassify_follows_the_accepted_codecs() {
         let video = |codec: &str, category| VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(format!("/v/{codec}.mkv")),
             relative_path: format!("{codec}.mkv"),
             name: format!("{codec}.mkv"),
@@ -931,6 +945,7 @@ mod tests {
     fn summarizes_categories_and_bytes() {
         let base = VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from("/videos/a.mp4"),
             relative_path: "a.mp4".into(),
             name: "a.mp4".into(),

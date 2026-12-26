@@ -291,6 +291,20 @@ fn every_frame_of_a_variable_rate_video_survives() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Some frames have the time of the one before.
+#[test]
+fn frames_with_the_same_time_are_all_kept_and_accepted() {
+    let _ = need_tools!();
+    let directory = temp_dir("same-times");
+    for container in ["mkv", "mp4"] {
+        let output = directory.join(format!("out.{container}"));
+        let converted = convert(&fixture("same-times.mkv"), &output);
+        assert_eq!(converted.frames, Some(48));
+        converted.check(&output).expect(container);
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn replaces_the_original_only_after_full_verification() {
     let (ffmpeg, ffprobe) = need_tools!();

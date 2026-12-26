@@ -9,6 +9,7 @@ use std::path::PathBuf;
 fn video(category: Category) -> VideoInfo {
     VideoInfo {
         hdr: false,
+        modified: None,
         path: PathBuf::from("/v/a.mkv"),
         relative_path: "a.mkv".into(),
         name: "a.mkv".into(),
