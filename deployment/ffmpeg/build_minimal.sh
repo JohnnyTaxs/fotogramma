@@ -13,8 +13,10 @@
 # successful install the matching vendor directory is refreshed.
 set -euo pipefail
 
-VERSION="${FFMPEG_VERSION:-9.0.2}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/ffmpeg/versions.sh
+. "$HERE/versions.sh"
+VERSION="$FFMPEG_VERSION"
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${FOTOGRAMMA_FFMPEG_WORK:-$ROOT/deployment/vendor/rust/build}"
 PREFIX="${1:-$WORK/ffmpeg-$VERSION}"
@@ -22,33 +24,21 @@ SRC="$WORK/ffmpeg-$VERSION"
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 mkdir -p "$WORK"
+fetch_source "$FFMPEG_URL" "$FFMPEG_SHA256" "$WORK/ffmpeg-$VERSION.tar.xz"
 if [ ! -d "$SRC" ]; then
-  echo "Downloading FFmpeg $VERSION ..."
-  curl -fL --retry 5 --retry-all-errors -o "$WORK/ffmpeg-$VERSION.tar.xz" \
-    "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
   tar -xf "$WORK/ffmpeg-$VERSION.tar.xz" -C "$WORK"
 fi
 
-X265_VERSION="${X265_VERSION:-4.3}"
-X265_PREFIX=""
-
-case "$(uname -s)" in
-  Darwin)
-    # Homebrew's x265 is a 7 MB arm64 build; rebuilding it would not save
-    # anything, so the packaged macOS toolchain keeps using it.
-    ;;
-  Linux)
-    # Distributions ship x265 with 8, 10 and 12-bit support (16 MB). Build a
-    # slim 8+10-bit library instead: it is the only bit-depth pair the
-    # application offers, and FFmpeg links it through pkg-config.
-    X265_PREFIX="$WORK/x265-$X265_VERSION"
-    if [ ! -f "$X265_PREFIX/lib/pkgconfig/x265.pc" ]; then
-      "$HERE/build_x265.sh" "$X265_PREFIX"
-    fi
-    export PKG_CONFIG_PATH="$X265_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    export FOTOGRAMMA_EXTRA_LIBDIRS="$X265_PREFIX/lib${FOTOGRAMMA_EXTRA_LIBDIRS:+:$FOTOGRAMMA_EXTRA_LIBDIRS}"
-    ;;
-esac
+# Packages ship x265 with 8, 10 and 12-bit support, in whatever version they
+# have that day. Build a slim 8+10-bit library from the pinned source instead:
+# it is the only bit-depth pair the application offers, and the version shipped
+# is known. FFmpeg links it through pkg-config.
+X265_PREFIX="$WORK/x265-$X265_VERSION"
+if [ ! -f "$X265_PREFIX/lib/pkgconfig/x265.pc" ]; then
+  "$HERE/build_x265.sh" "$X265_PREFIX"
+fi
+export PKG_CONFIG_PATH="$X265_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export FOTOGRAMMA_EXTRA_LIBDIRS="$X265_PREFIX/lib${FOTOGRAMMA_EXTRA_LIBDIRS:+:$FOTOGRAMMA_EXTRA_LIBDIRS}"
 
 cd "$SRC"
 
@@ -64,28 +54,33 @@ COMMON=(
   --disable-static
   --enable-gpl
   --enable-libx265
+  # Matroska tracks compressed with zlib (mkvmerge's default for PGS). Without
+  # it FFmpeg copies them still compressed and the subtitles are lost.
+  --enable-zlib
   --enable-ffmpeg
   --enable-ffprobe
   # Decoders needed to read every conversion input, copied audio, and the
-  # HEVC output during the full-decode verification.
+  # HEVC output during the full-decode verification. PNG, GIF and BMP are for
+  # cover pictures: they are copied, but FFmpeg needs their size to do it.
   --enable-decoder=hevc,h264,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video
   --enable-decoder=vc1,wmv2,wmv3,prores,dnxhd,dvvideo,mjpeg,theora,h263,h263p
   --enable-decoder=flv,rawvideo,msmpeg4v3,ffv1,huffyuv
   --enable-decoder=aac,ac3,eac3,dca,truehd,mlp,opus,vorbis,flac,alac,mp3,mp2
   --enable-decoder=pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be
   --enable-decoder=pcm_s32be,pcm_u8,pcm_alaw,pcm_mulaw
-  --enable-decoder=subrip,ass,ssa,webvtt,mov_text,hdmv_pgs_subtitle,dvd_subtitle
-  --enable-decoder=dvb_subtitle,text,eia_608,microdvd,sami
+  --enable-decoder=subrip,ass,ssa,webvtt,movtext
+  --enable-decoder=png,gif,bmp
   # HEVC output, optional AAC audio, and the tiny mpeg4 encoder used only to
-  # generate the self-test source with the packaged toolchain.
-  --enable-encoder=libx265,aac,mpeg4,wrapped_avframe,pcm_s16le
+  # generate the self-test source with the packaged toolchain. SubRip is for
+  # the text subtitles of an MP4 that goes into MKV.
+  --enable-encoder=libx265,aac,mpeg4,subrip,wrapped_avframe,pcm_s16le
   --enable-demuxer=mov,matroska,rawvideo
-  --enable-muxer=mov,mp4,matroska,null
+  --enable-muxer=mov,mp4,matroska,null,streamhash,data
   --enable-protocol=file,pipe
   --enable-filter=aformat,anull,aresample,asetpts,atrim,buffer,buffersink
   --enable-filter=abuffer,abuffersink,copy,format,fps,null,scale,setpts,trim
   --enable-parser=aac,ac3,av1,dca,flac,h264,hevc,mpegaudio,mpeg4video,mpegvideo
-  --enable-parser=opus,vorbis,vp3,vp8,vp9
+  --enable-parser=opus,vorbis,vp3,vp8,vp9,png
   --enable-bsf=null
 )
 
@@ -119,6 +114,7 @@ case "$SYSTEM" in
     python3 "$HERE/collect_linux.py" "$PREFIX" "$VENDOR"
     ;;
 esac
+collect_sources "$VENDOR"
 
 echo "Minimal FFmpeg installed in $PREFIX"
 echo "Vendored toolchain: $VENDOR"

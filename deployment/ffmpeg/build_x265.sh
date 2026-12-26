@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a slim x265 for the packaged application (Linux and Windows).
+# Build a slim x265 for the packaged application (every platform).
 #
 # Distribution packages ship x265 with all three bit depths, which makes the
 # combined library 16 MB on Ubuntu and 22 MB on MSYS2. The application only
@@ -16,8 +16,10 @@
 # tag stays empty and the resource-compiler configuration fails.
 set -euo pipefail
 
-VERSION="${X265_VERSION:-4.3}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/ffmpeg/versions.sh
+. "$HERE/versions.sh"
+VERSION="$X265_VERSION"
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${FOTOGRAMMA_FFMPEG_WORK:-$ROOT/deployment/vendor/rust/build}"
 PREFIX="${1:-$WORK/x265-$VERSION}"
@@ -40,14 +42,16 @@ case "$(uname -s)" in
   Linux | MINGW* | MSYS*)
     SHARED_LINK+=("-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc")
     ;;
+  Darwin)
+    # An absolute install name, so that collect_macos.py finds the library.
+    SHARED_LINK+=("-DCMAKE_INSTALL_NAME_DIR=$PREFIX/lib")
+    ;;
 esac
 
 mkdir -p "$WORK"
+fetch_source "$X265_URL" "$X265_SHA256" "$WORK/x265_$VERSION.tar.gz"
 if [ ! -d "$SRC" ]; then
-  echo "Downloading x265 $VERSION ..."
-  curl -fL --retry 5 --retry-all-errors -o "$WORK/x265-$VERSION.tar.gz" \
-    "https://github.com/Multicorewareinc/x265/releases/download/$VERSION/x265_$VERSION.tar.gz"
-  tar -xf "$WORK/x265-$VERSION.tar.gz" -C "$WORK"
+  tar -xf "$WORK/x265_$VERSION.tar.gz" -C "$WORK"
 fi
 
 rm -rf "$BUILD"

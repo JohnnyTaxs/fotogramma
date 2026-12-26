@@ -10,9 +10,10 @@ On macOS it also writes a drag-to-Applications ``.dmg`` (needs
 ``pip install dmgbuild``); the ZIP stays because the self-updater installs it.
 
 Environment:
-    FOTOGRAMMA_VERSION   overrides the version embedded in the bundle
+    FOTOGRAMMA_VERSION   the release tag: it must match the version of Cargo.toml
     FOTOGRAMMA_RUST_SKIP_BUILD  set to 1 to reuse an existing release binary
     FOTOGRAMMA_REQUIRE_DMG      set to 1 to fail when the DMG cannot be built
+    FOTOGRAMMA_PACK_SOURCES     set to 1 to pack the media sources (always on Linux)
 """
 
 from __future__ import annotations
@@ -26,6 +27,9 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deployment.licenses import pack_sources, write_licenses  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT
@@ -51,8 +55,13 @@ def workspace_version() -> str:
     match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if not match:
         raise RuntimeError("Cannot read the workspace version from Cargo.toml")
-    override = os.environ.get("FOTOGRAMMA_VERSION", "").strip()
-    return override.lstrip("v") if override else match.group(1)
+    version = match.group(1)
+    # The app compares its own version with the release tag: a package built
+    # under another tag would offer the same update for ever.
+    tag = os.environ.get("FOTOGRAMMA_VERSION", "").strip().removeprefix("v")
+    if tag and tag != version:
+        raise RuntimeError(f"The tag says {tag}, Cargo.toml says {version}")
+    return version
 
 
 def directory_size(path: Path) -> int:
@@ -92,12 +101,12 @@ def check_vendor() -> tuple[Path, Path, Path]:
         if not required.exists():
             raise RuntimeError(
                 f"Missing vendored media tool: {required}. "
-                "Build the minimal FFmpeg toolchain first (deployment/ffmpeg/README.md)."
+                "Build the minimal FFmpeg toolchain first (deployment/README.md)."
             )
     if SYSTEM != "Windows" and not libraries.is_dir():
         raise RuntimeError(
             f"Missing vendored media libraries: {libraries}. "
-            "Build the minimal FFmpeg toolchain first (deployment/ffmpeg/README.md)."
+            "Build the minimal FFmpeg toolchain first (deployment/README.md)."
         )
     return ffmpeg, ffprobe, libraries
 
@@ -145,15 +154,45 @@ def verify_cli(artifact: Path) -> None:
     version = subprocess.run([str(cli), "--version"], capture_output=True, text=True, env=environment)
     if version.returncode != 0 or not version.stdout.startswith("fotogramma-cli "):
         raise RuntimeError(f"fotogramma-cli --version failed: {version.stdout} {version.stderr}")
-    with tempfile.TemporaryDirectory() as directory:
-        scan = subprocess.run(
-            [str(cli), "scan", directory, "--no-cache", "-q"],
-            capture_output=True,
-            text=True,
-            env=environment,
-        )
-    if scan.returncode != 0:
-        raise RuntimeError(f"fotogramma-cli scan failed with the bundled tools: {scan.stderr}")
+    # Real files, so that FFmpeg's libraries are loaded and the clips read.
+    fixtures = ROOT / "crates" / "core" / "tests" / "fixtures"
+    scan = subprocess.run(
+        [str(cli), "scan", str(fixtures), "--no-cache", "-q"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=environment,
+    )
+    if scan.returncode != 0 or len(scan.stdout.splitlines()) != 2:
+        raise RuntimeError(f"fotogramma-cli scan failed with the bundled tools: {scan.stdout} {scan.stderr}")
+
+
+def verify_media_tools(artifact: Path) -> None:
+    """Convert and verify real clips with the FFmpeg inside the package."""
+    tools = artifact / "Contents" / "Resources" / "bin" if SYSTEM == "Darwin" else artifact / "bin"
+    subprocess.run(
+        ["cargo", "test", "--locked", "-p", "fotogramma-core", "--test", "conversion_pipeline"],
+        cwd=RUST,
+        check=True,
+        env={
+            **os.environ,
+            "FOTOGRAMMA_FFMPEG_DIR": str(tools),
+            "FOTOGRAMMA_REQUIRE_TOOLS": "1",
+        },
+    )
+
+
+def write_file_list(directory: Path) -> None:
+    """Name the package's own files: an update replaces these and no other
+    (``FILE_LIST`` in crates/core/src/update.rs)."""
+    target = directory / "package-files.txt"
+    target.touch()
+    files = sorted(
+        item.relative_to(directory).as_posix()
+        for item in directory.rglob("*")
+        if not item.is_dir() or item.is_symlink()
+    )
+    target.write_text("\n".join(files) + "\n", encoding="utf-8")
 
 
 def macos_bundle(binary: Path, version: str) -> Path:
@@ -174,6 +213,7 @@ def macos_bundle(binary: Path, version: str) -> Path:
     cli.chmod(0o755)
     shutil.copy2(ROOT / "deployment" / "Fotogramma.icns", resources / "Fotogramma.icns")
     copy_media_tools(resources)
+    write_licenses(resources / "licenses", VENDOR)
 
     info = {
         "CFBundleName": "Fotogramma",
@@ -215,6 +255,8 @@ def linux_bundle(binary: Path) -> Path:
     copy_media_tools(directory)
     for tool in (directory / "bin").iterdir():
         tool.chmod(0o755)
+    write_licenses(directory / "licenses", VENDOR)
+    write_file_list(directory)
     return directory
 
 
@@ -226,6 +268,8 @@ def windows_bundle(binary: Path) -> Path:
     shutil.copy2(binary, directory / "fotogramma.exe")
     shutil.copy2(cli_binary(), directory / "fotogramma-cli.exe")
     copy_media_tools(directory, flat_libraries=True)
+    write_licenses(directory / "licenses", VENDOR, windows=True)
+    write_file_list(directory)
     return directory
 
 
@@ -381,6 +425,7 @@ def main() -> int:
         raise SystemExit(f"Unsupported system: {SYSTEM}")
 
     verify_cli(artifact)
+    verify_media_tools(artifact)
     archive = build_archive(artifact)
     if SYSTEM == "Darwin":
         verify_macos_archive(artifact, archive)
@@ -394,6 +439,9 @@ def main() -> int:
             if dmg_bytes > MAX_DMG_BYTES:
                 raise RuntimeError("DMG exceeds the size budget")
             print(f"Disk image: {dmg}")
+    # The same two archives on every system: one job publishes them.
+    if SYSTEM == "Linux" or os.environ.get("FOTOGRAMMA_PACK_SOURCES") == "1":
+        print(f"Sources: {pack_sources(VENDOR, DIST)}")
     print(f"Version: {version}")
     print(f"Bundle: {artifact}")
     print(f"Archive: {archive}")

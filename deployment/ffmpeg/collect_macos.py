@@ -123,7 +123,7 @@ def main() -> int:
     manifest = {
         "system": "Darwin",
         "machine": "arm64",
-        "ffmpeg": "9.0.2",
+        "ffmpeg": run(str(destination / "bin" / "ffmpeg"), "-version").split()[2],
         "files": files,
     }
     (destination / "manifest.json").write_text(

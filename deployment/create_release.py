@@ -18,6 +18,14 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 NOTES_DIR = ROOT / "docs" / "releases"
 SUMS_NAME = "SHA256SUMS.txt"
+# A release without one of these is not a release.
+REQUIRED = (
+    "Fotogramma-Darwin-arm64.zip",
+    "Fotogramma-Darwin-arm64.dmg",
+    "Fotogramma-Linux-x86_64.zip",
+    "Fotogramma-Windows-amd64.zip",
+    "Fotogramma-media-sources.zip",
+)
 CONTENT_TYPES = {
     ".zip": "application/zip",
     ".dmg": "application/x-apple-diskimage",
@@ -61,29 +69,36 @@ class ReleaseClient:
         if data is not None:
             request.add_header("Content-Type", content_type)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urllib.request.urlopen(request, timeout=300) as response:
                 body = response.read()
                 return json.loads(body) if body else {}
         except urllib.error.HTTPError as error:
             details = error.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"GitHub API {method} {path}: HTTP {error.code}: {details}") from error
 
+    def find_release(self, tag: str) -> dict | None:
+        """The release of this tag, also when it is still a draft."""
+        releases = self.request("GET", f"/repos/{self.repository}/releases?per_page=100")
+        return next((item for item in releases if item.get("tag_name") == tag), None)
+
     def create_release(self, tag: str, body: str = "") -> dict:
+        """Open the release as a draft: nobody sees it before its files are there."""
         path = f"/repos/{self.repository}/releases"
-        payload = {"tag_name": tag, "name": f"Fotogramma {tag}", "draft": False, "prerelease": False}
-        if body:
-            payload["body"] = body
-        else:
-            payload["generate_release_notes"] = True
-        try:
+        release = self.find_release(tag)
+        if release is None:
+            payload = {"tag_name": tag, "name": f"Fotogramma {tag}", "draft": True, "prerelease": False}
+            if body:
+                payload["body"] = body
+            else:
+                payload["generate_release_notes"] = True
             return self.request("POST", path, payload)
-        except RuntimeError as error:
-            if "HTTP 422" not in str(error) and "HTTP 409" not in str(error):
-                raise
-        release = self.request("GET", f"{path}/tags/{urllib.parse.quote(tag, safe='')}")
         if body and release.get("body") != body:
             release = self.request("PATCH", f"{path}/{release['id']}", {"body": body})
         return release
+
+    def publish(self, release: dict) -> dict:
+        path = f"/repos/{self.repository}/releases/{release['id']}"
+        return self.request("PATCH", path, {"draft": False, "make_latest": "true"})
 
     def delete_asset_if_present(self, release: dict, name: str) -> None:
         for asset in release.get("assets", []):
@@ -119,15 +134,17 @@ def main() -> int:
 
     directory = Path(sys.argv[1])
     assets = sorted([*directory.glob("*.zip"), *directory.glob("*.dmg")])
-    if not assets:
-        raise SystemExit("No ZIP archives to publish")
+    missing = sorted(set(REQUIRED) - {asset.name for asset in assets})
+    if missing:
+        raise SystemExit(f"Missing files, nothing is published: {', '.join(missing)}")
     assets.append(write_checksums(assets, directory))
     client = ReleaseClient(api_url, repository, token)
     release = client.create_release(tag, release_notes(tag))
     for asset in assets:
         client.upload_asset(release, asset)
         print(f"Uploaded: {asset.name}")
-    print(f"Release updated: {release.get('html_url', release.get('url', tag))}")
+    release = client.publish(release)
+    print(f"Release published: {release.get('html_url', release.get('url', tag))}")
     return 0
 
 
