@@ -95,6 +95,8 @@ def write_licenses(destination: Path, vendor: Path, windows: bool = False) -> No
     """Write the ``licenses`` folder of a package."""
     collected = vendor / "licenses"
     required = ["FFmpeg-COPYING.GPLv2.txt", "x265-COPYING.txt"]
+    if windows:
+        required += ["gcc-COPYING3", "gcc-COPYING.RUNTIME", "libwinpthread-COPYING", "zlib-LICENSE"]
     for name in required:
         if not (collected / name).is_file():
             raise RuntimeError(f"Missing licence text: {collected / name}. Rebuild the media tools.")

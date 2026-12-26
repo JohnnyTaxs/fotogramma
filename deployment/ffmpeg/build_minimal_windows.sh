@@ -111,12 +111,11 @@ strip --strip-unneeded "$VENDOR/bin/"*.exe "$VENDOR/bin/"*.dll
 "$VENDOR/bin/ffprobe.exe" -hide_banner -version | head -n 1
 collect_sources "$VENDOR"
 # The MinGW runtime and zlib DLLs come from MSYS2 packages, with these licences.
-for name in gcc-libs libwinpthread winpthreads zlib; do
-  if [ -d "/ucrt64/share/licenses/$name" ]; then
-    find "/ucrt64/share/licenses/$name" -type f | while IFS= read -r file; do
-      cp "$file" "$VENDOR/licenses/$name-$(basename "$file")"
-    done
-  fi
+# A missing folder stops the build: a package without them is not published.
+for name in gcc libwinpthread zlib; do
+  for file in "/ucrt64/share/licenses/$name"/*; do
+    cp "$file" "$VENDOR/licenses/$name-$(basename "$file")"
+  done
 done
 echo "Vendored toolchain: $VENDOR"
 ls -lh "$VENDOR/bin"
