@@ -18,7 +18,7 @@ eframe = { version = "0.37", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-egui_extras = "0.37"
+egui_extras = "0.38"
 sys-locale = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 fotogramma-core = { path = "../core" }
