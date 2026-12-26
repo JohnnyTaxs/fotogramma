@@ -52,8 +52,9 @@ fn english_uses_english_separators_labels_and_messages() {
     let (replaced, message) = fotogramma_core::verification::replace_verified_output(
         std::path::Path::new("/"),
         std::path::Path::new("/tmp/x"),
+        None,
         std::path::Path::new("/missing"),
     );
     assert!(!replaced);
-    assert_eq!(message, "Invalid original path");
+    assert!(message.contains("Replacement is only available"));
 }

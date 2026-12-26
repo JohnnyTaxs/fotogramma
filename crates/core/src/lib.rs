@@ -15,6 +15,7 @@ pub mod media_tools;
 pub mod paths;
 pub mod queue;
 pub mod scanner;
+pub mod streams;
 pub mod update;
 pub mod verification;
 

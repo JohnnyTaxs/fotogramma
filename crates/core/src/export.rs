@@ -65,13 +65,10 @@ fn rows(videos: &[VideoInfo]) -> Vec<Row<'_>> {
 }
 
 pub fn to_paths(videos: &[VideoInfo]) -> String {
-    let mut text: String = videos
+    videos
         .iter()
-        .map(|video| video.path.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-    text.push('\n');
-    text
+        .map(|video| format!("{}\n", video.path.to_string_lossy()))
+        .collect()
 }
 
 pub fn to_json(videos: &[VideoInfo]) -> String {
@@ -288,7 +285,7 @@ mod tests {
             video("/b.mkv", "h264", 1, 1.0),
         ]);
         assert_eq!(text, "/a.mkv\n/b.mkv\n");
-        assert_eq!(render(&[], Format::Paths), "\n");
+        assert_eq!(render(&[], Format::Paths), "");
     }
 
     #[test]

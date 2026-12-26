@@ -1,21 +1,30 @@
 //! End-to-end checks of the conversion safety rules with real FFmpeg binaries.
 //!
-//! These tests are skipped when FFmpeg is not installed. They never touch a
-//! user file: every fixture lives in a private temporary directory.
+//! These tests are skipped when FFmpeg is not installed, unless
+//! `FOTOGRAMMA_REQUIRE_TOOLS` is set (CI): then its absence is a failure. They
+//! never touch a user file: every fixture lives in a private temporary
+//! directory.
 
 use fotogramma_core::conversion::{
-    allocate_output_path, allocate_partial_path, build_ffmpeg_args, profile,
+    allocate_output_path, allocate_partial_path, build_ffmpeg_args, profile, AudioMode,
+    ConversionProfile,
 };
 use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, prepare_command};
 use fotogramma_core::scanner::{probe_video, Category};
+use fotogramma_core::streams::{cover_args, read_streams, StreamInfo, StreamKind, StreamPlan};
 use fotogramma_core::verification::{
-    replace_verified_output, validate_conversion_output, validate_conversion_output_with_progress,
+    replace_verified_output, source_errors, validate_conversion_output, Expected, FileStamp,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
-    Some((ffmpeg_path().ok()?, ffprobe_path().ok()?))
+    let found = ffmpeg_path().ok().zip(ffprobe_path().ok());
+    assert!(
+        found.is_some() || std::env::var_os("FOTOGRAMMA_REQUIRE_TOOLS").is_none(),
+        "FFmpeg not found, but FOTOGRAMMA_REQUIRE_TOOLS is set"
+    );
+    found
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -96,20 +105,122 @@ fn make_source(ffmpeg: &Path, directory: &Path) -> (PathBuf, &'static str) {
     (source, codec)
 }
 
-fn convert(ffmpeg: &Path, source: &Path, destination: &Path, profile_key: &str) {
-    let selected = profile(profile_key).expect("profile");
-    let args = build_ffmpeg_args(&selected, source, destination);
-    let mut command = prepare_command(ffmpeg);
-    command.args(args);
-    run(&mut command, "ffmpeg conversion");
+/// A conversion done with the commands of the application.
+struct Converted {
+    streams: Vec<StreamInfo>,
+    plan: StreamPlan,
+    profile: ConversionProfile,
+    source: PathBuf,
+    log: Vec<String>,
+}
+
+impl Converted {
+    /// Hold `output` against the source, as before a replacement.
+    fn check(&self, output: &Path) -> Result<(), String> {
+        self.check_with(output, None, &mut |_| {})
+    }
+
+    fn check_with(
+        &self,
+        output: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_progress: &mut dyn FnMut(f64),
+    ) -> Result<(), String> {
+        let (ffmpeg, ffprobe) = tools().unwrap();
+        let info = probe_video(&self.source, Path::new("/"), &ffprobe, None).unwrap();
+        let expected = Expected {
+            source_streams: &self.streams,
+            plan: &self.plan,
+            audio: self.profile.audio_mode,
+            frames: None,
+        };
+        validate_conversion_output(
+            &info,
+            output,
+            &expected,
+            &ffprobe,
+            &ffmpeg,
+            cancel,
+            on_progress,
+        )
+    }
+}
+
+fn convert_with(source: &Path, destination: &Path, profile: ConversionProfile) -> Converted {
+    let (ffmpeg, ffprobe) = tools().unwrap();
+    let container = destination.extension().unwrap().to_str().unwrap();
+    let streams = read_streams(source, &ffprobe, None).expect("streams");
+    let plan = StreamPlan::new(&streams, container, &profile.pixel_format);
+    let directory = destination.parent().unwrap();
+    let mut covers = Vec::new();
+    if plan.covers_as_files {
+        covers = (0..plan.covers.len())
+            .map(|index| directory.join(format!("cover-{index}")))
+            .collect();
+    }
+    if !covers.is_empty() {
+        let mut command = prepare_command(&ffmpeg);
+        run(
+            command.args(cover_args(source, &plan, &covers)),
+            "read the covers",
+        );
+    }
+    let output = prepare_command(&ffmpeg)
+        .args(build_ffmpeg_args(
+            &profile,
+            source,
+            destination,
+            &plan,
+            &covers,
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .expect("ffmpeg");
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "ffmpeg conversion: {log}");
+    Converted {
+        streams,
+        plan,
+        profile,
+        source: source.to_path_buf(),
+        log: log.lines().map(str::to_string).collect(),
+    }
+}
+
+fn convert(source: &Path, destination: &Path) -> Converted {
+    convert_with(source, destination, profile("fast").unwrap())
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn kinds(path: &Path) -> Vec<(StreamKind, String)> {
+    let (_, ffprobe) = tools().unwrap();
+    read_streams(path, &ffprobe, None)
+        .unwrap()
+        .into_iter()
+        .map(|stream| (stream.kind, stream.codec))
+        .collect()
+}
+
+macro_rules! need_tools {
+    () => {
+        match tools() {
+            Some(tools) => tools,
+            None => {
+                eprintln!("FFmpeg not found: skipping media pipeline test");
+                return;
+            }
+        }
+    };
 }
 
 #[test]
 fn converts_a_short_h264_to_hevc_without_touching_the_original() {
-    let Some((ffmpeg, ffprobe)) = tools() else {
-        eprintln!("FFmpeg not found: skipping media pipeline test");
-        return;
-    };
+    let (ffmpeg, ffprobe) = need_tools!();
     let directory = temp_dir("copy");
     let (source, source_codec) = make_source(&ffmpeg, &directory);
     let original_bytes = std::fs::read(&source).expect("source bytes");
@@ -119,22 +230,13 @@ fn converts_a_short_h264_to_hevc_without_touching_the_original() {
     assert_eq!(info.codec.as_deref(), Some(source_codec));
 
     let output = allocate_output_path(&source, &directory, "mp4").expect("output path");
-    convert(&ffmpeg, &source, &output, "fast");
-
-    let (valid, message) = validate_conversion_output(&info, &output, &ffprobe, &ffmpeg);
-    assert!(valid, "validation failed: {message}");
+    let converted = convert(&source, &output);
 
     // The full decode reports how far it is, for the time left.
     let mut decoded = Vec::new();
-    let (valid, message) = validate_conversion_output_with_progress(
-        &info,
-        &output,
-        &ffprobe,
-        &ffmpeg,
-        None,
-        &mut |seconds| decoded.push(seconds),
-    );
-    assert!(valid, "validation with progress failed: {message}");
+    converted
+        .check_with(&output, None, &mut |seconds| decoded.push(seconds))
+        .expect("validation");
     assert!(
         decoded.last().is_some_and(|seconds| *seconds > 1.5),
         "decode progress: {decoded:?}"
@@ -142,19 +244,12 @@ fn converts_a_short_h264_to_hevc_without_touching_the_original() {
 
     // Stopped before it starts: the check fails and says so.
     let stop = std::sync::atomic::AtomicBool::new(true);
-    let (valid, _) = validate_conversion_output_with_progress(
-        &info,
-        &output,
-        &ffprobe,
-        &ffmpeg,
-        Some(&stop),
-        &mut |_| {},
-    );
-    assert!(!valid);
+    let stopped = converted.check_with(&output, Some(&stop), &mut |_| {});
+    assert!(stopped.is_err());
 
-    let converted = probe_video(&output, &directory, &ffprobe, None).expect("probe output");
-    assert_eq!(converted.category, Category::Compatible);
-    assert_eq!(converted.codec.as_deref(), Some("hevc"));
+    let result = probe_video(&output, &directory, &ffprobe, None).expect("probe output");
+    assert_eq!(result.category, Category::Compatible);
+    assert_eq!(result.codec.as_deref(), Some("hevc"));
 
     assert_eq!(
         std::fs::read(&source).expect("original still readable"),
@@ -166,33 +261,184 @@ fn converts_a_short_h264_to_hevc_without_touching_the_original() {
 
 #[test]
 fn replaces_the_original_only_after_full_verification() {
-    let Some((ffmpeg, ffprobe)) = tools() else {
-        eprintln!("FFmpeg not found: skipping media pipeline test");
-        return;
-    };
+    let (ffmpeg, ffprobe) = need_tools!();
     let directory = temp_dir("replace");
-    let (source, source_codec) = make_source(&ffmpeg, &directory);
-    let info = probe_video(&source, &directory, &ffprobe, None).expect("probe source");
-    assert_eq!(info.codec.as_deref(), Some(source_codec));
-    assert_eq!(info.category, Category::Convert);
+    let (source, _) = make_source(&ffmpeg, &directory);
+    let before = FileStamp::of(&source);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
 
-    let partial = allocate_partial_path(&source).expect("partial path");
-    convert(&ffmpeg, &source, &partial, "fast");
-
-    let (valid, message) = validate_conversion_output(&info, &partial, &ffprobe, &ffmpeg);
-    assert!(valid, "validation failed: {message}");
-
-    let (replaced, message) = replace_verified_output(&source, &partial, &ffprobe);
+    let partial = allocate_partial_path(&source, &directory, "mp4");
+    convert(&source, &partial)
+        .check(&partial)
+        .expect("validation");
+    let (replaced, message) = replace_verified_output(&source, &partial, before, &ffprobe);
     assert!(replaced, "replacement failed: {message}");
-    assert!(source.exists(), "the original path must hold the new file");
     assert!(!partial.exists(), "the partial file must be gone");
-
     let backup = directory.join("original.mp4.fotogramma-backup");
     assert!(!backup.exists(), "the backup must be removed after success");
 
-    let final_info = probe_video(&source, &directory, &ffprobe, None).expect("probe final");
-    assert_eq!(final_info.category, Category::Compatible);
-    assert_eq!(final_info.codec.as_deref(), Some("hevc"));
+    let result = probe_video(&source, &directory, &ffprobe, None).expect("probe final");
+    assert_eq!(result.codec.as_deref(), Some("hevc"));
+    let after = std::fs::metadata(&source).unwrap();
+    assert_eq!(after.modified().ok(), before.unwrap().modified);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(after.permissions().mode() & 0o777, 0o640);
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
 
+/// The packets of a subtitle track, as ffprobe reads them.
+fn subtitle_packets(path: &Path, codec: &str) -> usize {
+    let (_, ffprobe) = tools().unwrap();
+    let streams = read_streams(path, &ffprobe, None).unwrap();
+    let index = streams
+        .iter()
+        .find(|stream| stream.codec == codec)
+        .map(|stream| stream.index)
+        .expect(codec);
+    let output = prepare_command(&ffprobe)
+        .args(["-v", "error", "-select_streams", &index.to_string()])
+        .args(["-show_entries", "packet=size", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+/// mkvmerge compresses PGS by default. An FFmpeg without zlib copies nothing
+/// of it, or copies it still compressed, and ends with success.
+#[test]
+fn compressed_subtitles_fonts_and_covers_survive() {
+    need_tools!();
+    let directory = temp_dir("compressed");
+    let source = fixture("compressed-tracks.mkv");
+    let output = directory.join("out.mkv");
+    let converted = convert(&source, &output);
+    assert!(
+        source_errors(&converted.log).is_empty(),
+        "{:?}",
+        converted.log
+    );
+    converted.check(&output).expect("validation");
+    assert_eq!(subtitle_packets(&output, "hdmv_pgs_subtitle"), 6);
+    assert_eq!(subtitle_packets(&output, "subrip"), 2);
+    let expected: Vec<(StreamKind, String)> = kinds(&source)
+        .into_iter()
+        .map(|(kind, codec)| match kind {
+            StreamKind::Video => (kind, "hevc".to_string()),
+            _ => (kind, codec),
+        })
+        .collect();
+    assert_eq!(kinds(&output), expected);
+    assert_eq!(expected.len(), 7);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_result_without_the_subtitles_of_the_original_is_refused() {
+    let (ffmpeg, _) = need_tools!();
+    let directory = temp_dir("missing-subtitles");
+    let source = fixture("compressed-tracks.mkv");
+    let good = directory.join("good.mkv");
+    let converted = convert(&source, &good);
+    // One track less, and then the right number with another content.
+    let less = directory.join("less.mkv");
+    let mut command = prepare_command(&ffmpeg);
+    command.args(["-v", "error", "-i"]).arg(&good);
+    command.args(["-map", "0", "-map", "-0:s:0", "-c", "copy"]);
+    run(command.arg(&less), "drop a track");
+    assert!(converted.check(&less).is_err());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn an_mp4_with_subtitles_chapters_timecode_and_cover_goes_into_both_containers() {
+    let (_, ffprobe) = need_tools!();
+    let directory = temp_dir("extras");
+    let source = fixture("mp4-extras.mp4");
+    for container in ["mkv", "mp4"] {
+        let output = directory.join(format!("out.{container}"));
+        let converted = convert(&source, &output);
+        converted.check(&output).expect(container);
+        assert!(converted.plan.lost.is_empty());
+        let codecs: Vec<String> = kinds(&output)
+            .into_iter()
+            .filter(|(kind, _)| *kind != StreamKind::Rebuilt)
+            .map(|(_, codec)| codec)
+            .collect();
+        let subtitle = if container == "mkv" {
+            "subrip"
+        } else {
+            "mov_text"
+        };
+        assert_eq!(codecs, ["hevc", "aac", subtitle, "mjpeg"]);
+        let text = prepare_command(&ffprobe)
+            .args(["-v", "error", "-show_chapters", "-show_streams"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&text.stdout).to_lowercase();
+        assert!(text.contains("title=two"), "chapters in {container}");
+        assert!(
+            text.contains("timecode=01:00:00"),
+            "timecode in {container}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn aac_audio_passes_the_verification() {
+    need_tools!();
+    let directory = temp_dir("aac");
+    let output = directory.join("out.mkv");
+    let mut selected = profile("fast").unwrap();
+    selected.audio_mode = AudioMode::Aac;
+    convert_with(&fixture("compressed-tracks.mkv"), &output, selected)
+        .check(&output)
+        .expect("validation");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Overwrite some bytes in the middle of a file.
+fn damage(path: &Path, output: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let middle = bytes.len() / 2;
+    for byte in &mut bytes[middle..middle + 2000] {
+        *byte ^= 0x5a;
+    }
+    std::fs::write(output, bytes).unwrap();
+}
+
+/// FFmpeg ends with success after decoding errors: the messages decide.
+#[test]
+fn damage_is_seen_in_the_source_and_in_the_result() {
+    need_tools!();
+    let directory = temp_dir("damage");
+    let source = fixture("mp4-extras.mp4");
+    let good = directory.join("good.mp4");
+    let converted = convert(&source, &good);
+    assert!(source_errors(&converted.log).is_empty());
+
+    let broken = directory.join("broken.mp4");
+    damage(&good, &broken);
+    assert!(converted.check(&broken).is_err());
+
+    let broken_source = directory.join("source.mp4");
+    damage(&source, &broken_source);
+    let converted = convert(&broken_source, &directory.join("from-broken.mp4"));
+    assert!(
+        !source_errors(&converted.log).is_empty(),
+        "the damage is told"
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }

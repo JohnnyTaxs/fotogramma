@@ -1,7 +1,6 @@
 //! Discovery and metadata scanning, including ffprobe process control.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -267,7 +266,25 @@ fn walk(
         };
         if file_type.is_dir() {
             directories.push(path);
-        } else if path.is_file() {
+        } else if file_type.is_symlink() {
+            // A link to a file is left out like a link to a folder: replacing
+            // it would put the new film in place of the link.
+            continue;
+        } else if let Some(original) = unfinished_replacement(&path) {
+            let name = file_name(&original);
+            let message = if original.exists() {
+                crate::tr!(
+                    "Sostituzione interrotta: questa è la copia dell’originale. Controlla {name}, poi eliminala.",
+                    "Interrupted replacement: this is the copy of the original. Check {name}, then delete it."
+                )
+            } else {
+                crate::tr!(
+                    "Sostituzione interrotta: questo è l’originale. Rinominalo in {name} per riaverlo.",
+                    "Interrupted replacement: this is the original. Rename it to {name} to have it back."
+                )
+            };
+            on_error(&path, &message);
+        } else if file_type.is_file() && !is_own_or_system_file(&path) {
             files.push(path);
         }
     }
@@ -302,6 +319,24 @@ fn walk(
         on_progress(candidates.len(), &relative);
     }
     Ok(())
+}
+
+/// The suffix of an original set aside while its replacement is checked.
+pub const BACKUP_SUFFIX: &str = ".fotogramma-backup";
+/// In the name of every output that is not finished yet.
+pub const PARTIAL_MARK: &str = ".h265.partial";
+
+/// The original's own path, when `path` is a backup left by a crash.
+fn unfinished_replacement(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.strip_suffix(BACKUP_SUFFIX)?;
+    Some(path.with_file_name(name))
+}
+
+/// An output that a crash left half written, or one of the `._name` files
+/// macOS writes next to the real ones on foreign disks.
+fn is_own_or_system_file(path: &Path) -> bool {
+    let name = file_name(path);
+    name.starts_with("._") || name.contains(PARTIAL_MARK)
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -405,6 +440,80 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+/// What a short command printed.
+pub struct Captured {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunError {
+    Cancelled,
+    TimedOut,
+    Io(String),
+}
+
+/// Run a command to its end and collect its output. It is killed when
+/// `cancel` is set or when it takes longer than `limit`: a disk that stopped
+/// answering must not hang the application.
+pub fn run_captured(
+    mut command: Command,
+    limit: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Captured, RunError> {
+    if is_cancelled(cancel) {
+        return Err(RunError::Cancelled);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| RunError::Io(error.to_string()))?;
+    fn collect(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    }
+    let stdout = collect(child.stdout.take().expect("piped stdout"));
+    let stderr = collect(child.stderr.take().expect("piped stderr"));
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let outcome = loop {
+        if is_cancelled(cancel) {
+            break Err(RunError::Cancelled);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break Err(RunError::TimedOut);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status.success()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => break Err(RunError::Io(error.to_string())),
+        }
+    };
+    let success = match outcome {
+        Ok(success) => success,
+        Err(error) => {
+            // A process stuck in a disk read cannot be killed at once, so
+            // nobody waits for it here.
+            let _ = child.kill();
+            std::thread::spawn(move || child.wait());
+            return Err(error);
+        }
+    };
+    let text = |reader: std::thread::JoinHandle<Vec<u8>>| {
+        String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned()
+    };
+    Ok(Captured {
+        success,
+        stdout: text(stdout),
+        stderr: text(stderr),
+    })
+}
+
 /// Read the first video stream (`v:0`) and stop ffprobe promptly on cancellation.
 pub fn probe_video(
     file_path: &Path,
@@ -427,45 +536,13 @@ pub fn probe_video(
         .arg("stream=codec_name,width,height,color_transfer:format=duration,size")
         .arg("-of")
         .arg("json")
-        .arg(file_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .arg(file_path);
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return Ok(error_video(file_path, root, error.to_string(), size));
-        }
-    };
-
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buffer);
-        buffer
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buffer);
-        buffer
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(PROBE_TIMEOUT_SECONDS);
-    let status = loop {
-        if is_cancelled(cancel) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(ProbeError::Cancelled);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
+    let limit = Duration::from_secs(PROBE_TIMEOUT_SECONDS);
+    let output = match run_captured(command, Some(limit), cancel) {
+        Ok(output) => output,
+        Err(RunError::Cancelled) => return Err(ProbeError::Cancelled),
+        Err(RunError::TimedOut) => {
             return Ok(error_video(
                 file_path,
                 root,
@@ -476,19 +553,11 @@ pub fn probe_video(
                 size,
             ));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => {
-                return Ok(error_video(file_path, root, error.to_string(), size));
-            }
-        }
+        Err(RunError::Io(error)) => return Ok(error_video(file_path, root, error, size)),
     };
+    let (stdout, stderr) = (output.stdout, output.stderr);
 
-    let stdout = String::from_utf8_lossy(&stdout_reader.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
-
-    if !status.success() {
+    if !output.success {
         let details = if stderr.trim().is_empty() {
             if stdout.trim().is_empty() {
                 crate::i18n::tr_str(
@@ -697,25 +766,6 @@ pub fn summarize(videos: &[VideoInfo], total: Option<usize>) -> Summary {
     summary
 }
 
-pub fn stream_categories(json: &str) -> Result<BTreeMap<String, usize>, String> {
-    let metadata: serde_json::Value =
-        serde_json::from_str(json).map_err(|error| error.to_string())?;
-    let mut counts = BTreeMap::new();
-    for stream in metadata
-        .get("streams")
-        .and_then(|value| value.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let kind = stream
-            .get("codec_type")
-            .and_then(|value| value.as_str())
-            .unwrap_or("unknown");
-        *counts.entry(kind.to_string()).or_insert(0) += 1;
-    }
-    Ok(counts)
-}
-
 fn number(value: &serde_json::Value) -> Option<f64> {
     let parsed = match value {
         serde_json::Value::Number(number) => number.as_f64(),
@@ -908,15 +958,6 @@ mod tests {
         assert_eq!(summary.errors, 1);
         assert_eq!(summary.to_convert_bytes, 100);
         assert_eq!(summary.total_bytes, 150);
-    }
-
-    #[test]
-    fn parses_stream_categories() {
-        let json =
-            r#"{"streams":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"audio"}]}"#;
-        let counts = stream_categories(json).unwrap();
-        assert_eq!(counts["video"], 1);
-        assert_eq!(counts["audio"], 2);
     }
 
     #[test]

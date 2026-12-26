@@ -36,6 +36,7 @@ fn cli(arguments: &[&str]) -> (i32, String, String) {
 
 fn library(name: &str) -> Option<PathBuf> {
     let (Ok(ffmpeg), Ok(_)) = (ffmpeg_path(), ffprobe_path()) else {
+        assert!(std::env::var_os("FOTOGRAMMA_REQUIRE_TOOLS").is_none());
         eprintln!("skipped: ffmpeg and ffprobe are not available");
         return None;
     };
@@ -93,7 +94,8 @@ fn csv_and_json_carry_the_details_and_everything_can_be_listed() {
     let rows: Vec<&str> = csv.lines().collect();
     assert!(rows[0].starts_with("path,folder,codec,category"));
     assert_eq!(rows.len(), 4, "a header and three videos: {csv}");
-    assert!(csv.contains("mpeg4") && csv.contains(",error,") || csv.contains("error"));
+    assert_eq!(csv.matches(",mpeg4,convert").count(), 2, "{csv}");
+    assert_eq!(csv.matches(",error,").count(), 1, "{csv}");
 
     let (_, json, _) = cli(&[
         "scan",
@@ -128,7 +130,7 @@ fn accepted_codecs_change_what_is_left_and_the_exit_code_can_report_it() {
         "--fail-if-convert",
     ]);
     assert_eq!(code, 0);
-    assert!(stdout.trim().is_empty());
+    assert_eq!(stdout, "", "an empty list is empty, not an empty line");
     // Default codecs: two are left, and the exit code says so.
     let (code, _, _) = cli(&["scan", &root_text, "--no-cache", "-q", "--fail-if-convert"]);
     assert_eq!(code, 1);
@@ -171,4 +173,20 @@ fn usage_errors_exit_with_2_and_help_and_version_work() {
     let (code, stdout, _) = cli(&["--help"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("--fail-if-convert"));
+}
+
+#[test]
+fn an_interrupted_replacement_is_reported_and_partial_files_are_not_videos() {
+    let Some(root) = library("backup") else {
+        return;
+    };
+    std::fs::rename(root.join("a.mp4"), root.join("a.mp4.fotogramma-backup")).unwrap();
+    std::fs::copy(root.join("Show/b.mp4"), root.join("b.h265.partial.mp4")).unwrap();
+    std::fs::copy(root.join("Show/b.mp4"), root.join("._b.mp4")).unwrap();
+    let root_text = root.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = cli(&["scan", &root_text, "--no-cache"]);
+    assert_eq!(code, 3, "{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stderr.contains("a.mp4.fotogramma-backup"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&root);
 }

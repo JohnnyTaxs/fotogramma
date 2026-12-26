@@ -105,14 +105,19 @@ pub fn visible_indices(
         .map(|(index, _)| index)
         .collect();
 
+    if sort.column == 0 {
+        // Asked at every frame: make each lowercase path once, not at every
+        // comparison.
+        indices.sort_by_cached_key(|index| videos[*index].relative_path.to_lowercase());
+        if !sort.ascending {
+            indices.reverse();
+        }
+        return indices;
+    }
     indices.sort_by(|left, right| {
         let a = &videos[*left];
         let b = &videos[*right];
         let ordering = match sort.column {
-            0 => a
-                .relative_path
-                .to_lowercase()
-                .cmp(&b.relative_path.to_lowercase()),
             1 => a
                 .codec
                 .as_deref()

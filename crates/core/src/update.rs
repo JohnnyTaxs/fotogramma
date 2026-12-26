@@ -285,6 +285,13 @@ pub fn download(
     Ok(target)
 }
 
+fn unsafe_archive() -> String {
+    tr!(
+        "Il pacchetto contiene un collegamento non ammesso.",
+        "The package contains a link that is not allowed."
+    )
+}
+
 /// Unpack a release archive with the zip crate, keeping permissions and
 /// symbolic links and skipping macOS resource-fork entries.
 pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
@@ -307,6 +314,14 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
             fs::create_dir_all(&out).map_err(|error| error.to_string())?;
             continue;
         }
+        // Nothing may be written through a link that the archive itself made.
+        let through_link = relative
+            .ancestors()
+            .skip(1)
+            .any(|parent| !parent.as_os_str().is_empty() && destination.join(parent).is_symlink());
+        if through_link || out.is_symlink() {
+            return Err(unsafe_archive());
+        }
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
@@ -316,6 +331,10 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<(), String> {
             entry
                 .read_to_string(&mut link)
                 .map_err(|error| error.to_string())?;
+            // The only links of a package are between libraries of one folder.
+            if link.is_empty() || link.contains('/') || link == ".." {
+                return Err(unsafe_archive());
+            }
             std::os::unix::fs::symlink(link, &out).map_err(|error| error.to_string())?;
             continue;
         }
@@ -455,17 +474,90 @@ fn verify_signature(staged: &Path) -> Result<(), String> {
     })
 }
 
-/// Remove a staging folder left behind by an interrupted update, and the old
-/// copy a swap could not delete (on Windows a file of the program that just
-/// quit can stay locked for a while).
+/// Remove what an interrupted update left behind: the staging folder, and the
+/// old copy a swap could not delete (on Windows a file of the program that
+/// just quit can stay locked for a while). Only what is recognised as the
+/// application's own is touched.
 pub fn clean_staging(target: &InstallTarget) {
     if let Some(staging) = target.staging_directory() {
-        let _ = fs::remove_dir_all(staging);
+        let own = [target.staged_name(), "swap.sh", "__MACOSX", ".DS_Store"];
+        let only_own = fs::read_dir(&staging).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .all(|entry| own.iter().any(|name| entry.file_name() == *name))
+        });
+        if only_own && !staging.is_symlink() {
+            let _ = fs::remove_dir_all(staging);
+        }
     }
     let old = old_copy(&target.path);
-    if old.exists() {
-        let _ = fs::remove_dir_all(old);
+    if old.is_symlink() || !old.is_dir() {
+        return;
     }
+    if cfg!(target_os = "macos") {
+        // An application bundle holds nothing but the application.
+        if old.join("Contents/MacOS").is_dir() && target.path.join("Contents/MacOS").is_dir() {
+            let _ = fs::remove_dir_all(old);
+        }
+    } else {
+        // Versions up to 2.13 moved the whole folder here, also the files
+        // the user had put in it: those stay.
+        let mut own = own_files(&target.path);
+        own.extend(own_files(&old));
+        for file in own {
+            let _ = fs::remove_file(old.join(file));
+        }
+        remove_empty_folders(&old);
+    }
+}
+
+/// The list of its own files that a Linux or Windows package carries.
+const FILE_LIST: &str = "package-files.txt";
+
+/// Every file under `root`, as relative paths. Links count as files.
+fn files_under(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(root.join(&folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let relative = folder.join(entry.file_name());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(relative);
+            } else {
+                files.push(relative);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The files a package says are its own, kept inside its folder.
+fn own_files(package: &Path) -> std::collections::BTreeSet<PathBuf> {
+    fs::read_to_string(package.join(FILE_LIST))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| PathBuf::from(line.trim()))
+        .filter(|path| {
+            path.components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                && !path.as_os_str().is_empty()
+        })
+        .collect()
+}
+
+/// Remove `root` and the folders in it, as far as they are empty.
+fn remove_empty_folders(root: &Path) {
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_folders(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(root);
 }
 
 /// Where the swap moves the installed copy before putting the new one in place.
@@ -488,12 +580,14 @@ fn remove_with_retries(path: &Path, tries: u32, delay: Duration) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 const SWAP_SCRIPT: &str = r#"#!/bin/sh
 # $1 pid to wait for, $2 installed copy, $3 new copy, $4 staging folder,
 # $5 "1" to start the new version afterwards.
 while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
 old="$2.fotogramma-old"
+# An earlier swap that failed half way: that copy is the only one.
+if [ ! -e "$2" ] && [ -e "$old" ]; then mv "$old" "$2"; fi
 rm -rf "$old"
 if mv "$2" "$old"; then
   if mv "$3" "$2"; then
@@ -504,14 +598,16 @@ if mv "$2" "$old"; then
 fi
 rm -rf "$4"
 if [ "$5" = "1" ]; then
-  if [ "$(uname)" = "Darwin" ]; then open "$2"; else "$2/fotogramma" >/dev/null 2>&1 & fi
+  open "$2"
 fi
 "#;
 
-/// The swap done in Rust, used on Windows (a copy of the program runs it, see
-/// `spawn_swap`) and tested everywhere. Windows will not rename a folder while
-/// a program inside it runs, so the move is retried until the old process has
-/// gone. On failure the installed copy is left as it was.
+/// The swap on Linux and Windows, where the application is a folder of files
+/// and the user may keep others in it, or may have unpacked it into a folder
+/// of theirs. Only the package's own files move, one by one: the old ones to
+/// `<folder>.fotogramma-old`, the new ones into their place. On a failure
+/// every move is undone. Windows will not rename a program that runs, so a
+/// move is tried again until the old process has gone.
 pub fn apply_swap(
     installed: &Path,
     staged: &Path,
@@ -536,42 +632,101 @@ fn apply_swap_with(
     tries: u32,
     delay: Duration,
 ) -> Result<(), String> {
+    let new_files = files_under(staged);
+    if new_files.is_empty() || !installed.is_dir() {
+        return Err(tr!(
+            "La nuova versione o quella installata non c’è più.",
+            "The new version or the installed one is gone."
+        ));
+    }
     let old = old_copy(installed);
-    let _ = fs::remove_dir_all(&old);
-    let mut moved = Err(String::new());
-    for attempt in 0..tries {
-        moved = fs::rename(installed, &old).map_err(|error| error.to_string());
-        if moved.is_ok() {
+    clean_staging_old(&old);
+    if old.exists() {
+        return Err(tr!(
+            "La cartella {} esiste già: spostala prima di aggiornare.",
+            "The folder {} already exists: move it before updating.",
+            old.display()
+        ));
+    }
+    // Files of the old version that the new one no longer has go too.
+    let mut leaving = own_files(installed);
+    leaving.extend(new_files.iter().cloned());
+    leaving.retain(|file| installed.join(file).symlink_metadata().is_ok());
+
+    let mut tries_left = tries.max(1);
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut result = Ok(());
+    let moves = leaving
+        .iter()
+        .map(|file| (installed.join(file), old.join(file)))
+        .chain(
+            new_files
+                .iter()
+                .map(|file| (staged.join(file), installed.join(file))),
+        );
+    for (from, to) in moves {
+        result = loop {
+            let moved = to
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::rename(&from, &to));
+            tries_left = tries_left.saturating_sub(u32::from(moved.is_err()));
+            match moved {
+                Err(_) if tries_left > 0 => std::thread::sleep(delay),
+                moved => break moved.map_err(|error| format!("{}: {error}", from.display())),
+            }
+        };
+        if result.is_err() {
             break;
         }
-        if attempt + 1 < tries {
-            std::thread::sleep(delay);
+        done.push((from, to));
+    }
+    if let Err(error) = result {
+        for (from, to) in done.iter().rev() {
+            let _ = fs::rename(to, from);
         }
+        remove_empty_folders(&old);
+        return Err(error);
     }
-    moved?;
-    if let Err(error) = fs::rename(staged, installed) {
-        let _ = fs::rename(&old, installed);
-        return Err(error.to_string());
-    }
+
     if relaunch {
         let executable = installed.join(format!("fotogramma{}", std::env::consts::EXE_SUFFIX));
         let _ = Command::new(executable)
             .current_dir(std::env::temp_dir())
             .spawn();
     }
-    // The old copy can still be locked by the process that just quit (or by
-    // an antivirus scan): keep trying, and the next start removes what is left.
+    // It holds only the files moved above. One can still be locked by the
+    // process that just quit (or by an antivirus scan): keep trying, and the
+    // next start removes what is left.
     remove_with_retries(&old, tries.min(40), delay);
     remove_with_retries(staging, tries.min(40), delay);
     Ok(())
 }
 
+/// An empty old copy is no obstacle.
+fn clean_staging_old(old: &Path) {
+    if old.is_dir() && !old.is_symlink() {
+        for file in own_files(old) {
+            let _ = fs::remove_file(old.join(file));
+        }
+        remove_empty_folders(old);
+    }
+}
+
 /// Entry point of the helper process: `fotogramma --apply-update <pid>
 /// <installed> <new copy> <staging> <0|1>`. Returns the exit code.
 pub fn run_apply_update(args: &[String]) -> i32 {
-    let [_pid, installed, staged, staging, relaunch] = args else {
+    let [pid, installed, staged, staging, relaunch] = args else {
         return 2;
     };
+    // Windows refuses to move the files until the old process has gone; Linux
+    // does not, so wait for it.
+    if cfg!(target_os = "linux") {
+        let process = Path::new("/proc").join(pid);
+        while process.exists() {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
     match apply_swap(
         Path::new(installed),
         Path::new(staged),
@@ -580,10 +735,13 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     ) {
         Ok(()) => 0,
         Err(error) => {
-            let _ = fs::write(
-                std::env::temp_dir().join("fotogramma-update.log"),
-                format!("The update could not replace {installed}: {error}\nThe new version is in {staged}.\n"),
-            );
+            if let Some(directory) = crate::paths::config_dir() {
+                let _ = fs::create_dir_all(&directory);
+                let _ = fs::write(
+                    directory.join("update-error.log"),
+                    format!("The update could not replace {installed}: {error}\nThe new version is in {staged}.\n"),
+                );
+            }
             1
         }
     }
@@ -616,13 +774,23 @@ pub fn spawn_swap(
         )
     })?;
     let flag = if relaunch { "1" } else { "0" };
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     let mut command = {
         use std::os::unix::process::CommandExt;
         let script = staging.join("swap.sh");
         fs::write(&script, SWAP_SCRIPT).map_err(|error| error.to_string())?;
         let mut command = Command::new("/bin/sh");
         command.arg(&script);
+        command.process_group(0);
+        command.current_dir(std::env::temp_dir());
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        use std::os::unix::process::CommandExt;
+        // This very program: Linux keeps it running after its file has moved.
+        let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+        command.arg("--apply-update");
         command.process_group(0);
         command.current_dir(std::env::temp_dir());
         command
@@ -828,7 +996,7 @@ mod tests {
         assert_eq!(target.path, Path::new("/Applications/Fotogramma.app"));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_swap_script_replaces_the_copy_and_cleans_up() {
         let directory = scratch("swap");
@@ -919,18 +1087,89 @@ mod tests {
     }
 
     #[test]
-    fn a_leftover_old_copy_is_removed_at_the_next_start() {
+    fn apply_swap_never_touches_files_that_are_not_its_own() {
+        let directory = scratch("apply-shared");
+        // Unpacked into a folder with other things in it.
+        let installed = directory.join("Downloads");
+        let staging = directory.join(".fotogramma-update");
+        let staged = staging.join("Fotogramma");
+        for (file, text) in [
+            ("fotogramma", "old"),
+            ("lib/libgone.so", "old"),
+            (FILE_LIST, "fotogramma\nlib/libgone.so\npackage-files.txt\n"),
+            ("holiday.mkv", "mine"),
+            ("bin/my-script", "mine"),
+        ] {
+            let path = installed.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir_all(staged.join("bin")).unwrap();
+        fs::write(staged.join("fotogramma"), "new").unwrap();
+        fs::write(staged.join("bin/ffmpeg"), "new").unwrap();
+        apply_swap_with(&installed, &staged, &staging, false, 2, Duration::ZERO).unwrap();
+        let read = |file: &str| fs::read_to_string(installed.join(file)).unwrap_or_default();
+        assert_eq!(read("fotogramma"), "new");
+        assert_eq!(read("bin/ffmpeg"), "new");
+        assert_eq!(read("holiday.mkv"), "mine");
+        assert_eq!(read("bin/my-script"), "mine");
+        assert!(!installed.join("lib/libgone.so").exists());
+        assert!(!old_copy(&installed).exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_leftover_old_copy_is_removed_at_the_next_start_without_the_users_files() {
         let directory = scratch("leftover");
+        let mac = cfg!(target_os = "macos");
         let installed = directory.join("Fotogramma");
-        let old = directory.join("Fotogramma.fotogramma-old");
-        fs::create_dir_all(&installed).unwrap();
-        fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("fotogramma.exe"), "old").unwrap();
-        clean_staging(&InstallTarget {
+        let old = old_copy(&installed);
+        let program = if mac {
+            "Contents/MacOS/fotogramma"
+        } else {
+            "fotogramma"
+        };
+        for root in [&installed, &old] {
+            fs::create_dir_all(root.join(program).parent().unwrap()).unwrap();
+            fs::write(root.join(program), "x").unwrap();
+            fs::write(root.join(FILE_LIST), format!("{program}\n{FILE_LIST}\n")).unwrap();
+        }
+        let target = InstallTarget {
             path: installed.clone(),
-        });
+        };
+        clean_staging(&target);
         assert!(!old.exists());
-        assert!(installed.exists());
+        assert!(installed.join(program).exists());
+
+        // Something else under one of the names stays where it is.
+        let staging = target.staging_directory().unwrap();
+        for folder in [&old, &staging] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("film.mkv"), "mine").unwrap();
+        }
+        clean_staging(&target);
+        assert!(old.join("film.mkv").exists());
+        assert!(staging.join("film.mkv").exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_cannot_write_through_its_own_link() {
+        use zip::write::SimpleFileOptions;
+        let directory = scratch("zip-link");
+        let archive = directory.join("a.zip");
+        for (link, target) in [("Fotogramma", "."), ("Fotogramma", "/tmp")] {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let options = SimpleFileOptions::default();
+            writer.add_symlink(link, target, options).unwrap();
+            writer.start_file("Fotogramma/escape", options).unwrap();
+            writer.write_all(b"no").unwrap();
+            writer.finish().unwrap();
+            let out = directory.join("out");
+            let _ = fs::remove_dir_all(&out);
+            assert!(extract_zip(&archive, &out).is_err(), "{target}");
+        }
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -939,7 +1178,7 @@ mod tests {
         assert_eq!(run_apply_update(&["1".to_string()]), 2);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_swap_keeps_the_installed_copy() {
         let directory = scratch("swap-fail");

@@ -134,7 +134,15 @@ impl ScanCache {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let file = File {
             version: VERSION,
-            entries: self.lock().entries.values().cloned().collect(),
+            // JSON cannot hold a path that is not valid Unicode: such a file is
+            // probed again next time.
+            entries: self
+                .lock()
+                .entries
+                .values()
+                .filter(|entry| entry.video.path.to_str().is_some())
+                .cloned()
+                .collect(),
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;

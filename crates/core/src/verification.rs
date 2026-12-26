@@ -1,204 +1,320 @@
 //! Full validation and atomic replacement for verified H.265 outputs.
 
-use crate::media_tools::{ffprobe_path, prepare_command};
-use crate::scanner::{probe_video, stream_categories, VideoInfo};
+use crate::conversion::{can_replace, AudioMode};
+use crate::i18n::tr_str;
+use crate::media_tools::prepare_command;
+use crate::scanner::{probe_video, run_captured, RunError, VideoInfo, BACKUP_SUFFIX};
+use crate::streams::{main_video, read_streams, StreamInfo, StreamKind, StreamPlan};
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-pub fn stream_counts(
-    path: &Path,
-    ffprobe: &Path,
-) -> Result<std::collections::BTreeMap<String, usize>, String> {
-    let mut command = prepare_command(ffprobe);
-    command
-        .arg("-v")
-        .arg("error")
-        .arg("-show_entries")
-        .arg("stream=codec_type")
-        .arg("-of")
-        .arg("json")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| {
-        crate::tr!(
-            "Impossibile leggere gli stream: {error}",
-            "Cannot read the streams: {error}"
-        )
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            crate::i18n::tr_str("Impossibile leggere gli stream", "Cannot read the streams")
-                .to_string()
-        } else {
-            stderr
-        });
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stream_categories(&stdout)
+/// Size and date of a file, to notice that it changed meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
 }
 
-/// Codec names of the subtitle streams of a file.
-pub fn subtitle_codecs(path: &Path, ffprobe: &Path) -> Result<Vec<String>, String> {
-    let mut command = prepare_command(ffprobe);
-    command
-        .args(["-v", "error", "-select_streams", "s"])
-        .args(["-show_entries", "stream=codec_name", "-of", "json"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command.output().map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-    parse_subtitle_codecs(&String::from_utf8_lossy(&output.stdout))
-}
-
-pub fn parse_subtitle_codecs(json: &str) -> Result<Vec<String>, String> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
-    Ok(value
-        .get("streams")
-        .and_then(|streams| streams.as_array())
-        .map(|streams| {
-            streams
-                .iter()
-                .map(|stream| {
-                    stream
-                        .get("codec_name")
-                        .and_then(|name| name.as_str())
-                        .unwrap_or("unknown")
-                        .to_string()
-                })
-                .collect()
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
         })
-        .unwrap_or_default())
+    }
 }
 
-/// Validate metadata, duration, streams and a full decode before replacement.
+/// What the conversion was asked to do, so the result can be held against it.
+pub struct Expected<'a> {
+    pub source_streams: &'a [StreamInfo],
+    pub plan: &'a StreamPlan,
+    pub audio: AudioMode,
+    /// The frames the encoder wrote, when FFmpeg said it.
+    pub frames: Option<u64>,
+}
+
+/// The lines of FFmpeg's log that speak of the file being read. FFmpeg ends
+/// with success even when it could not decode part of a file, so its messages
+/// have to be read. What the writing side says is left out: the result is
+/// checked on its own.
+pub fn source_errors(log: &[String]) -> Vec<String> {
+    const WRITER: [&str; 6] = [
+        "[mp4 @",
+        "[matroska @",
+        "[out#",
+        "[vost#",
+        "[libx265 @",
+        "x265 [",
+    ];
+    log.iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .filter(|line| !WRITER.iter().any(|prefix| line.starts_with(prefix)))
+        .filter(|line| !line.starts_with("Last message repeated"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn failed(details: &str) -> String {
+    crate::tr!(
+        "Decodifica completa non riuscita: {details}",
+        "Full decode failed: {details}"
+    )
+}
+
+fn interrupted() -> String {
+    tr_str("Verifica interrotta", "Verification interrupted").to_string()
+}
+
+/// Check that a conversion holds everything it should, before it takes the
+/// place of the original: codec, duration, one stream for each expected one,
+/// copied streams equal bit by bit, and a full decode without a single error
+/// and with every frame. `on_progress` gets the seconds decoded so far;
+/// setting `cancel` stops the check, which then fails.
 pub fn validate_conversion_output(
     original: &VideoInfo,
     output: &Path,
-    ffprobe: &Path,
-    ffmpeg: &Path,
-) -> (bool, String) {
-    validate_conversion_output_with_progress(original, output, ffprobe, ffmpeg, None, &mut |_| {})
-}
-
-/// The same checks, reporting the seconds of video decoded so far through
-/// `on_progress`; setting `cancel` kills the decode and fails the check.
-pub fn validate_conversion_output_with_progress(
-    original: &VideoInfo,
-    output: &Path,
+    expected: &Expected,
     ffprobe: &Path,
     ffmpeg: &Path,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(f64),
-) -> (bool, String) {
+) -> Result<(), String> {
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
-    let metadata = match probe_video(output, parent, ffprobe, None) {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            return (
-                false,
-                crate::i18n::tr_str("Verifica interrotta", "Verification interrupted").to_string(),
-            )
-        }
-    };
+    let metadata = probe_video(output, parent, ffprobe, cancel).map_err(|_| interrupted())?;
     if let Some(error) = metadata.error {
-        return (false, error);
+        return Err(error);
     }
     if metadata.codec.as_deref() != Some("hevc") {
-        return (
-            false,
-            crate::i18n::tr_str(
-                "Il codec di output non è HEVC",
-                "The output codec is not HEVC",
-            )
-            .to_string(),
-        );
+        return Err(tr_str(
+            "Il codec di output non è HEVC",
+            "The output codec is not HEVC",
+        )
+        .to_string());
+    }
+    check_duration(original.duration, metadata.duration)?;
+
+    let streams = read_streams(output, ffprobe, cancel)?;
+    check_streams(expected, &streams)?;
+
+    let source = expected.plan.copied(expected.audio);
+    let copied = stream_hashes(&original.path, &source, ffmpeg, cancel)?;
+    let written = stream_hashes(output, &output_copies(expected, &streams), ffmpeg, cancel)?;
+    if copied != written {
+        return Err(tr_str(
+            "Audio, sottotitoli o copertine non coincidono con l’originale",
+            "Audio, subtitles or covers do not match the original",
+        )
+        .to_string());
     }
 
-    match (original.duration, metadata.duration) {
-        (Some(original_duration), Some(output_duration)) => {
-            let tolerance = 1.0_f64.max(original_duration * 0.01);
-            if (original_duration - output_duration).abs() > tolerance {
-                return (
-                    false,
-                    crate::tr!(
-                        "Durata non coerente: originale {original_duration:.2}s, output {output_duration:.2}s",
-                        "Duration mismatch: original {original_duration:.2}s, output {output_duration:.2}s"
-                    ),
-                );
+    let frames = decode_everything(output, &streams, ffmpeg, cancel, on_progress)?;
+    match (expected.frames, frames) {
+        (Some(encoded), decoded) if decoded != Some(encoded) => Err(crate::tr!(
+            "Fotogrammi mancanti: scritti {encoded}, letti {}",
+            "Missing frames: {encoded} written, {} read",
+            decoded.unwrap_or(0)
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn check_duration(original: Option<f64>, output: Option<f64>) -> Result<(), String> {
+    match (original, output) {
+        (Some(original), Some(output)) => {
+            // 1% of a long film would be more than a minute.
+            let tolerance = (original * 0.01).clamp(1.0, 5.0);
+            if (original - output).abs() > tolerance {
+                return Err(crate::tr!(
+                    "Durata non coerente: originale {original:.2}s, output {output:.2}s",
+                    "Duration mismatch: original {original:.2}s, output {output:.2}s"
+                ));
             }
+            Ok(())
         }
-        (Some(_), None) => {
-            return (
-                false,
-                crate::i18n::tr_str(
-                    "Durata del file convertito non disponibile",
-                    "Duration of the converted file not available",
-                )
-                .to_string(),
-            );
-        }
-        _ => {}
+        (Some(_), None) => Err(tr_str(
+            "Durata del file convertito non disponibile",
+            "Duration of the converted file not available",
+        )
+        .to_string()),
+        _ => Ok(()),
     }
+}
 
-    match (
-        stream_counts(&original.path, ffprobe),
-        stream_counts(output, ffprobe),
-    ) {
-        (Ok(original_streams), Ok(output_streams)) => {
-            if original_streams != output_streams {
-                return (
-                    false,
-                    crate::i18n::tr_str(
-                        "Il numero o il tipo di stream non coincide con l’originale",
-                        "The number or type of streams does not match the original",
-                    )
-                    .to_string(),
-                );
+fn of_kind(streams: &[StreamInfo], kind: StreamKind) -> Vec<&StreamInfo> {
+    streams
+        .iter()
+        .filter(|stream| stream.kind == kind)
+        .collect()
+}
+
+/// One stream of the right kind and codec for each one of the plan.
+fn check_streams(expected: &Expected, output: &[StreamInfo]) -> Result<(), String> {
+    let source = |index: &u32| {
+        expected
+            .source_streams
+            .iter()
+            .find(|stream| stream.index == *index)
+    };
+    let codecs = |kind| -> Vec<String> {
+        of_kind(output, kind)
+            .into_iter()
+            .map(|stream| stream.codec.clone())
+            .collect()
+    };
+    let wanted = |indexes: &[u32]| -> Vec<String> {
+        indexes
+            .iter()
+            .filter_map(source)
+            .map(|stream| stream.codec.clone())
+            .collect()
+    };
+    let plan = expected.plan;
+    let mut videos = vec!["hevc".to_string()];
+    videos.extend(wanted(&plan.other_videos));
+    let audio = match expected.audio {
+        AudioMode::Copy => wanted(&plan.audio),
+        AudioMode::Aac => vec!["aac".to_string(); plan.audio.len()],
+    };
+    let subtitles: Vec<String> = plan
+        .subtitles
+        .iter()
+        .filter_map(|(index, converted)| {
+            if *converted {
+                Some("subrip".to_string())
+            } else {
+                source(index).map(|stream| stream.codec.clone())
             }
-        }
-        (Err(error), _) | (_, Err(error)) => return (false, error),
+        })
+        .collect();
+    let covers: Vec<u32> = plan.covers.iter().map(|cover| cover.index).collect();
+    // The content of an attachment is its private data, not packets.
+    let attached = |streams: Vec<&StreamInfo>| -> Vec<String> {
+        streams
+            .into_iter()
+            .map(|stream| stream.extradata_hash.clone())
+            .collect()
+    };
+    let same = codecs(StreamKind::Video) == videos
+        && codecs(StreamKind::Audio) == audio
+        && codecs(StreamKind::Subtitle) == subtitles
+        && codecs(StreamKind::Cover) == wanted(&covers)
+        && of_kind(output, StreamKind::Data).len() == plan.data.len()
+        && attached(of_kind(output, StreamKind::Attachment))
+            == attached(plan.attachments.iter().filter_map(source).collect());
+    if same {
+        Ok(())
+    } else {
+        Err(tr_str(
+            "Il numero o il tipo di stream non coincide con l’originale",
+            "The number or type of streams does not match the original",
+        )
+        .to_string())
     }
+}
 
+/// The streams of the output that correspond to [`StreamPlan::copied`].
+fn output_copies(expected: &Expected, output: &[StreamInfo]) -> Vec<u32> {
+    let indexes = |kind| -> Vec<u32> {
+        of_kind(output, kind)
+            .into_iter()
+            .map(|stream| stream.index)
+            .collect()
+    };
+    let mut copies: Vec<u32> = indexes(StreamKind::Video).into_iter().skip(1).collect();
+    if expected.audio == AudioMode::Copy {
+        copies.extend(indexes(StreamKind::Audio));
+    }
+    copies.extend(
+        indexes(StreamKind::Subtitle)
+            .into_iter()
+            .zip(&expected.plan.subtitles)
+            .filter(|(_, (_, converted))| !converted)
+            .map(|(index, _)| index),
+    );
+    copies.extend(indexes(StreamKind::Data));
+    copies.extend(indexes(StreamKind::Cover));
+    copies
+}
+
+/// The hash of the packets of each stream in `indexes`, in that order.
+fn stream_hashes(
+    path: &Path,
+    indexes: &[u32],
+    ffmpeg: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>, String> {
+    if indexes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut command = prepare_command(ffmpeg);
+    command.args(["-v", "error", "-i"]).arg(path);
+    for index in indexes {
+        command.args(["-map", &format!("0:{index}")]);
+    }
+    command.args(["-c", "copy", "-f", "streamhash", "-hash", "md5", "-"]);
+    let output = run_captured(command, None, cancel).map_err(|error| match error {
+        RunError::Io(error) => failed(&error),
+        _ => interrupted(),
+    })?;
+    if !output.success {
+        return Err(failed(output.stderr.lines().last().unwrap_or_default()));
+    }
+    // `0,a,MD5=…`; a stream without a single packet still has its line.
+    let hashes: Vec<String> = output
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_once("MD5=").map(|(_, hash)| hash.to_string()))
+        .collect();
+    if hashes.len() != indexes.len() {
+        return Err(failed(tr_str("dati mancanti", "missing data")));
+    }
+    Ok(hashes)
+}
+
+/// Audio the packaged FFmpeg can decode. A copied track of another kind is
+/// covered by its hash alone.
+const DECODABLE_AUDIO: [&str; 12] = [
+    "aac", "ac3", "eac3", "dts", "truehd", "mlp", "opus", "vorbis", "flac", "alac", "mp3", "mp2",
+];
+
+/// Decode the video and every audio track, and return the number of frames.
+/// One line of error is a failure, whatever the exit code says.
+fn decode_everything(
+    output: &Path,
+    streams: &[StreamInfo],
+    ffmpeg: &Path,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(f64),
+) -> Result<Option<u64>, String> {
     let mut command = prepare_command(ffmpeg);
     command
-        .arg("-v")
-        .arg("error")
-        .arg("-nostats")
-        .arg("-progress")
-        .arg("pipe:1")
-        .arg("-i")
-        .arg(output)
-        .arg("-f")
-        .arg("null")
-        .arg("-")
+        .args(["-v", "error", "-xerror", "-nostats"])
+        .args(["-progress", "pipe:1", "-i"])
+        .arg(output);
+    if let Some(video) = main_video(streams) {
+        command.args(["-map", &format!("0:{}", video.index)]);
+    }
+    for stream in of_kind(streams, StreamKind::Audio) {
+        if DECODABLE_AUDIO.contains(&stream.codec.as_str()) || stream.codec.starts_with("pcm_") {
+            command.args(["-map", &format!("0:{}", stream.index)]);
+        }
+    }
+    command
+        .args(["-fps_mode", "passthrough", "-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return (
-                false,
-                crate::tr!(
-                    "Decodifica completa non riuscita: {error}",
-                    "Full decode failed: {error}"
-                ),
-            );
-        }
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|error| failed(&error.to_string()))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (line_sender, line_receiver) = mpsc::channel::<String>();
@@ -209,26 +325,24 @@ pub fn validate_conversion_output_with_progress(
             }
         }
     });
-    let error_reader = thread::spawn(move || {
-        BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-            .collect::<Vec<String>>()
-    });
-    let mut cancelled = false;
+    let error_reader = thread::spawn(move || read_log(stderr));
+    let mut frames = None;
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = child.kill();
-            cancelled = true;
-            break;
+            let _ = child.wait();
+            return Err(interrupted());
         }
         match line_receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
+                let line = line.trim();
                 // FFmpeg names it out_time_ms, but the value is in microseconds.
-                if let Some(value) = line.trim().strip_prefix("out_time_ms=") {
+                if let Some(value) = line.strip_prefix("out_time_ms=") {
                     if let Ok(micros) = value.parse::<f64>() {
                         on_progress((micros / 1_000_000.0).max(0.0));
                     }
+                } else if let Some(value) = line.strip_prefix("frame=") {
+                    frames = value.trim().parse().ok().or(frames);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -237,94 +351,167 @@ pub fn validate_conversion_output_with_progress(
     }
     let status = child.wait();
     let _ = reader.join();
-    let stderr_lines = error_reader.join().unwrap_or_default();
-    if cancelled {
-        return (
-            false,
-            crate::i18n::tr_str("Verifica interrotta", "Verification interrupted").to_string(),
-        );
+    let log = error_reader.join().unwrap_or_default();
+    let status = status.map_err(|error| failed(&error.to_string()))?;
+    let first = log.iter().find(|line| !line.trim().is_empty());
+    match (status.success(), first) {
+        (true, None) => Ok(frames),
+        (_, Some(line)) => Err(failed(line.trim())),
+        (false, None) => Err(failed(tr_str("errore sconosciuto", "unknown error"))),
     }
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            return (
-                false,
-                crate::tr!(
-                    "Decodifica completa non riuscita: {error}",
-                    "Full decode failed: {error}"
-                ),
-            );
+}
+
+/// Everything a process writes to its log, up to a limit: a badly damaged
+/// file can give one line for every frame. The pipe is always read to its
+/// end, or the process would block. File names in it may not be UTF-8.
+pub fn read_log(pipe: impl std::io::Read) -> Vec<String> {
+    const LIMIT: usize = 500;
+    let mut lines = Vec::new();
+    for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+        if lines.len() < LIMIT {
+            lines.push(String::from_utf8_lossy(&line).trim_end().to_string());
         }
-    };
-    if !status.success() {
-        let last = stderr_lines
-            .iter()
-            .rev()
-            .map(|line| line.trim())
-            .find(|line| !line.is_empty())
-            .unwrap_or("");
-        let details = if last.is_empty() {
-            crate::i18n::tr_str("errore sconosciuto", "unknown error")
-        } else {
-            last
-        };
-        return (
-            false,
-            crate::tr!(
-                "Decodifica completa non riuscita: {details}",
-                "Full decode failed: {details}"
-            ),
-        );
     }
-    (
-        true,
-        crate::i18n::tr_str("Verifica completa superata", "Full verification passed").to_string(),
-    )
+    lines
+}
+
+/// Give a converted file the modification date of the original, so media
+/// servers that sort by date do not see the whole library as new, and a later
+/// scan can tell which file it was made from.
+pub fn copy_date(source: &Path, output: &Path) {
+    let time = fs::metadata(source).and_then(|metadata| metadata.modified());
+    let file = fs::OpenOptions::new().write(true).open(output);
+    if let (Ok(time), Ok(file)) = (time, file) {
+        let _ = file.set_modified(time);
+    }
+}
+
+fn backup_path(source: &Path) -> Option<PathBuf> {
+    let mut name = source.file_name()?.to_os_string();
+    name.push(BACKUP_SUFFIX);
+    Some(source.with_file_name(name))
+}
+
+/// What would stop [`replace_verified_output`], asked before the hours of
+/// encoding rather than after them.
+pub fn check_replaceable(source: &Path) -> Result<(), String> {
+    if !can_replace(source) {
+        return Err(tr_str(
+            "La sostituzione è disponibile solo per file MKV e MP4",
+            "Replacement is only available for MKV and MP4 files",
+        )
+        .to_string());
+    }
+    if fs::symlink_metadata(source).is_ok_and(|data| data.file_type().is_symlink()) {
+        return Err(tr_str(
+            "È un collegamento a un altro file: converti quello.",
+            "This is a link to another file: convert that one.",
+        )
+        .to_string());
+    }
+    match backup_path(source) {
+        Some(backup) if backup.exists() => Err(crate::tr!(
+            "Backup già presente: {}. Spostalo o eliminalo prima di riprovare.",
+            "Backup already present: {}. Move or delete it before trying again.",
+            backup.display()
+        )),
+        Some(_) => Ok(()),
+        None => Err(tr_str("Percorso originale non valido", "Invalid original path").to_string()),
+    }
+}
+
+/// Keep the original under the backup name. A second link leaves the original
+/// in its place, so that there is no moment without it; where the disk has no
+/// links the file is renamed.
+fn set_aside(source: &Path, backup: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, backup).or_else(|_| fs::rename(source, backup))
+}
+
+/// Wait until a file, or a folder's list of names, is really on the disk.
+fn sync(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        // Windows cannot open a folder this way, and some shares refuse it.
+        if let Ok(folder) = fs::File::open(path) {
+            let _ = folder.sync_all();
+        }
+        return Ok(());
+    }
+    match fs::OpenOptions::new().write(true).open(path)?.sync_all() {
+        // Some network shares have no such request.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Give the new file the date, permissions, group and extended attributes
+/// (Finder tags, for one) of the original. What the disk refuses is left as it is.
+fn copy_attributes(source: &Path, output: &Path) {
+    let Ok(metadata) = fs::metadata(source) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for name in xattr::list(source).into_iter().flatten() {
+            if let Ok(Some(value)) = xattr::get(source, &name) {
+                let _ = xattr::set(output, &name, &value);
+            }
+        }
+        let _ = std::os::unix::fs::chown(output, None, Some(metadata.gid()));
+    }
+    copy_date(source, output);
+    // Last: a read-only file takes no other change.
+    let _ = fs::set_permissions(output, metadata.permissions());
 }
 
 /// Atomically replace the original, restoring a backup on any failure.
+/// `before` is what the original looked like when its conversion started: a
+/// file that changed since then is not the one that was converted.
 pub fn replace_verified_output(
     original_path: &Path,
     output: &Path,
+    before: Option<FileStamp>,
     ffprobe: &Path,
 ) -> (bool, String) {
     let source = original_path;
-    let Some(file_name) = source.file_name() else {
+    if let Err(error) = check_replaceable(source) {
+        return (false, error);
+    }
+    if before.is_none() || FileStamp::of(source) != before {
         return (
             false,
-            crate::i18n::tr_str("Percorso originale non valido", "Invalid original path")
-                .to_string(),
+            tr_str(
+                "Originale non modificato: il file è cambiato durante la conversione",
+                "Original left unchanged: the file changed during the conversion",
+            )
+            .to_string(),
         );
-    };
-    let backup =
-        source.with_file_name(format!("{}.fotogramma-backup", file_name.to_string_lossy()));
-    if backup.exists() {
+    }
+    let backup = backup_path(source).expect("checked above");
+    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    // Before anything moves, the new file has to be on the disk for good.
+    if let Err(error) = sync(output) {
         return (
             false,
             crate::tr!(
-                "Backup già presente: {}. Spostalo o eliminalo prima di riprovare.",
-                "Backup already present: {}. Move or delete it before trying again.",
-                backup.display()
+                "Originale non modificato: {error}",
+                "Original left unchanged: {error}"
             ),
         );
     }
+    copy_attributes(source, output);
     let result = (|| -> Result<(), String> {
-        fs::rename(source, &backup).map_err(|error| error.to_string())?;
-        if let Err(error) = fs::rename(output, source) {
-            let restore = fs::rename(&backup, source);
-            return Err(match restore {
-                Ok(()) => crate::tr!(
-                    "Impossibile sostituire l'originale: {error}",
-                    "Cannot replace the original: {error}"
-                ),
-                Err(restore_error) => crate::tr!(
-                    "Impossibile sostituire l'originale: {error}. Ripristino non riuscito: {restore_error}. Backup: {}",
-                    "Cannot replace the original: {error}. Restore failed: {restore_error}. Backup: {}",
-                    backup.display()
-                ),
-            });
-        }
-        let parent = source.parent().unwrap_or_else(|| Path::new("."));
+        set_aside(source, &backup).map_err(|error| error.to_string())?;
+        // On failure the backup goes back in place below.
+        fs::rename(output, source).map_err(|error| error.to_string())?;
+        let _ = sync(parent);
         let final_info = probe_video(source, parent, ffprobe, None).map_err(|_| {
             crate::i18n::tr_str("Controllo finale interrotto", "Final check interrupted")
                 .to_string()
@@ -383,21 +570,15 @@ pub fn replace_verified_output(
     }
 }
 
-/// Put the backup back in place. On Windows a rename cannot replace an
-/// existing file, so the failed output is removed first.
+/// Put the backup back in place, over the failed output if it is there.
 fn restore_backup(backup: &Path, source: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if source.exists() {
-            let _ = fs::remove_file(source);
-        }
+    fs::rename(backup, source)?;
+    // Renaming one link over another of the same file does nothing on Unix:
+    // the original is in its place, only the second name is left.
+    if source.exists() && backup.exists() {
+        fs::remove_file(backup)?;
     }
-    fs::rename(backup, source)
-}
-
-/// Resolve ffprobe with the same rules used by the scan.
-pub fn resolve_ffprobe() -> Result<std::path::PathBuf, String> {
-    ffprobe_path()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -423,39 +604,44 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backup_is_never_deleted_before_validation() {
-        let directory = std::env::temp_dir().join(format!("foto-replace-{}", std::process::id()));
+    fn scratch(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("foto-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    /// An original and its conversion, and the outcome of the replacement.
+    /// ffprobe is missing, so the final check always fails.
+    fn replace(directory: &Path, before: Option<FileStamp>) -> (bool, String) {
         let original = directory.join("one.mkv");
         let output = directory.join("one.h265.partial.mkv");
-        fs::write(&original, b"original").unwrap();
         fs::write(&output, b"converted").unwrap();
+        replace_verified_output(&original, &output, before, Path::new("/missing/ffprobe"))
+    }
+
+    #[test]
+    fn a_stale_backup_stops_the_replacement() {
+        let directory = scratch("replace");
+        let original = directory.join("one.mkv");
+        fs::write(&original, b"original").unwrap();
         let backup = directory.join("one.mkv.fotogramma-backup");
         fs::write(&backup, b"stale").unwrap();
-
-        let (replaced, message) =
-            replace_verified_output(&original, &output, Path::new("/missing/ffprobe"));
+        assert!(check_replaceable(&original).is_err(), "known beforehand");
+        let (replaced, message) = replace(&directory, FileStamp::of(&original));
         assert!(!replaced);
         assert!(message.contains("Backup già presente"));
         assert_eq!(fs::read(&original).unwrap(), b"original");
-        assert_eq!(fs::read(&output).unwrap(), b"converted");
+        assert_eq!(fs::read(&backup).unwrap(), b"stale");
         let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
     fn failed_final_check_restores_the_original() {
-        let directory = std::env::temp_dir().join(format!("foto-restore-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).unwrap();
+        let directory = scratch("restore");
         let original = directory.join("one.mkv");
-        let output = directory.join("one.h265.partial.mkv");
         fs::write(&original, b"original").unwrap();
-        fs::write(&output, b"converted").unwrap();
-
-        let (replaced, _) =
-            replace_verified_output(&original, &output, Path::new("/missing/ffprobe"));
+        let (replaced, _) = replace(&directory, FileStamp::of(&original));
         assert!(!replaced);
         assert_eq!(fs::read(&original).unwrap(), b"original");
         assert!(!directory.join("one.mkv.fotogramma-backup").exists());
@@ -463,44 +649,87 @@ mod tests {
     }
 
     #[test]
-    fn duration_tolerance_is_one_percent_or_one_second() {
-        let base = video(Path::new("/videos/one.mkv"));
-        assert!(base.duration.unwrap() * 0.01 < 1.0);
+    fn an_original_that_changed_meanwhile_is_kept() {
+        let directory = scratch("changed");
+        let original = directory.join("one.mkv");
+        fs::write(&original, b"original").unwrap();
+        let before = FileStamp::of(&original);
+        fs::write(&original, b"a newer and longer version").unwrap();
+        let (replaced, message) = replace(&directory, before);
+        assert!(!replaced && message.contains("cambiato"), "{message}");
+        assert_eq!(fs::read(&original).unwrap(), b"a newer and longer version");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_replaced() {
+        let directory = scratch("link");
+        let target = directory.join("target.mkv");
+        let link = directory.join("one.mkv");
+        fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (replaced, _) = replace(&directory, FileStamp::of(&link));
+        assert!(!replaced);
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn duration_tolerance_is_one_percent_between_one_and_five_seconds() {
+        assert!(check_duration(Some(10.0), Some(10.9)).is_ok());
+        assert!(check_duration(Some(10.0), Some(11.1)).is_err());
+        assert!(check_duration(Some(300.0), Some(297.5)).is_ok());
+        assert!(check_duration(Some(7200.0), Some(7190.0)).is_err());
+        assert!(check_duration(Some(10.0), None).is_err());
+        assert!(check_duration(None, Some(10.0)).is_ok());
     }
 
     #[test]
     fn replacing_a_path_without_a_file_name_is_refused() {
-        let (replaced, message) =
-            replace_verified_output(Path::new("/"), Path::new("/tmp/x"), Path::new("/missing"));
+        let missing = Path::new("/missing");
+        let (replaced, _) =
+            replace_verified_output(Path::new("/"), Path::new("/tmp/x"), None, missing);
         assert!(!replaced);
-        assert!(message.contains("Percorso originale non valido"));
     }
 
     #[test]
     fn validation_fails_when_the_output_cannot_be_probed() {
-        let directory = std::env::temp_dir().join(format!("foto-validate-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).unwrap();
+        let directory = scratch("validate");
         let output = directory.join("one.h265.partial.mkv");
         fs::write(&output, b"not a video").unwrap();
-        let (valid, _) = validate_conversion_output(
+        let valid = validate_conversion_output(
             &video(&directory.join("one.mkv")),
             &output,
+            &Expected {
+                source_streams: &[],
+                plan: &StreamPlan::default(),
+                audio: AudioMode::Copy,
+                frames: None,
+            },
             Path::new("/missing/ffprobe"),
             Path::new("/missing/ffmpeg"),
+            None,
+            &mut |_| {},
         );
-        assert!(!valid);
+        assert!(valid.is_err());
         let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
-    fn subtitle_codecs_are_read_from_ffprobe_json() {
-        let json = r#"{"streams":[{"codec_name":"subrip"},{"codec_name":"hdmv_pgs_subtitle"},{}]}"#;
-        assert_eq!(
-            parse_subtitle_codecs(json).unwrap(),
-            vec!["subrip", "hdmv_pgs_subtitle", "unknown"]
-        );
-        assert!(parse_subtitle_codecs("{}").unwrap().is_empty());
-        assert!(parse_subtitle_codecs("not json").is_err());
+    fn only_messages_about_the_source_count_as_its_errors() {
+        let log = [
+            "[mp4 @ 0x1] Valid timecode frame rate must be specified.",
+            "    Last message repeated 1 times",
+            "",
+            "[matroska,webm @ 0x2] Unsupported encoding type",
+            "[h264 @ 0x3] error while decoding MB 1 2",
+            "x265 [warning]: something",
+        ]
+        .map(String::from);
+        let errors = source_errors(&log);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("Unsupported"));
     }
 }

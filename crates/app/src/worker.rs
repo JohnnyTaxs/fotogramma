@@ -4,7 +4,7 @@
 use eframe::egui;
 use fotogramma_core::cache::ScanCache;
 use fotogramma_core::conversion::{
-    allocate_output_path, allocate_partial_path, build_ffmpeg_args, container_for, existing_output,
+    allocate_output_path, allocate_partial_path, build_ffmpeg_args, existing_output, finish_output,
     output_dir_for, profile_for_video, ConversionProfile,
 };
 use fotogramma_core::formatting::SpaceChange;
@@ -12,14 +12,15 @@ use fotogramma_core::i18n::tr_str;
 use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, prepare_command};
 use fotogramma_core::queue::PendingQueue;
 use fotogramma_core::scanner::{
-    common_folder, discover_videos_filtered, probe_videos_cached, DiscoveryWarning, ScanFilter,
-    VideoInfo,
+    common_folder, discover_videos_filtered, probe_videos_cached, run_captured, DiscoveryWarning,
+    ScanFilter, VideoInfo,
 };
+use fotogramma_core::streams::{container_for, cover_args, read_streams, StreamInfo, StreamPlan};
 use fotogramma_core::update::{self, InstallTarget, Release};
 use fotogramma_core::verification::{
-    replace_verified_output, subtitle_codecs, validate_conversion_output_with_progress,
+    check_replaceable, copy_date, read_log, replace_verified_output, source_errors,
+    validate_conversion_output, Expected, FileStamp,
 };
-use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -195,7 +196,10 @@ fn probe_and_send(
         &mut progressed,
     );
     if let (Some(cache), Some(file)) = (&cache, &options.cache_file) {
-        cache.finish(directory, complete_folder && !outcome.cancelled);
+        cache.finish(
+            directory,
+            complete_folder && !outcome.cancelled && warnings.is_empty(),
+        );
         // A cache that cannot be written only costs speed next time.
         let _ = cache.save(file);
     }
@@ -204,7 +208,7 @@ fn probe_and_send(
         .iter()
         .filter(|video| video.category == fotogramma_core::scanner::Category::Convert)
         .filter_map(|video| {
-            let folder = output_dir_for(&video.path, &options.output_dir);
+            let folder = output_dir_for(&video.path, std::path::Path::new(&options.output_dir));
             existing_output(&video.path, &folder).map(|output| (video.path.clone(), output))
         })
         .collect();
@@ -249,17 +253,6 @@ pub struct ConversionResult {
     pub new_size: Option<u64>,
     /// The result saved too little: it was dropped and the original kept.
     pub skipped: bool,
-}
-
-/// Give a converted file the modification date of the original, so media
-/// servers that sort by date do not see the whole library as new.
-fn restore_mtime(time: Option<std::time::SystemTime>, path: &std::path::Path) {
-    let Some(time) = time else {
-        return;
-    };
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
-        let _ = file.set_modified(time);
-    }
 }
 
 /// Seconds left for `remaining_media` seconds of video, from how fast the
@@ -369,9 +362,9 @@ fn run_conversion(
     ctx: &egui::Context,
 ) -> Result<(), String> {
     let ffmpeg = ffmpeg_path()?;
+    let ffprobe = ffprobe_path()?;
     // Held until the queue ends, on this thread (Windows ties it to the thread).
     let _awake = crate::platform::SleepGuard::acquire(options.prevent_sleep);
-    let ffprobe = ffprobe_path().ok();
     let queue_file = options.queue_file.clone();
     let save_queue = |remaining: &[VideoInfo]| {
         if let Some(file) = &queue_file {
@@ -385,15 +378,17 @@ fn run_conversion(
                     container.clone(),
                     replace_original,
                     options.min_saving_percent,
+                    options.stop_if_larger,
                 );
                 let _ = queue.save(file);
             }
         }
     };
-    save_queue(&videos);
-    if !replace_original {
+    if !replace_original && !destination_dir.as_os_str().is_empty() {
+        // One folder for everything: without it nothing can be converted.
         std::fs::create_dir_all(&destination_dir).map_err(|error| error.to_string())?;
     }
+    save_queue(&videos);
     let mut results = Vec::new();
     let total = videos.len();
 
@@ -405,81 +400,30 @@ fn run_conversion(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // MP4 cannot hold most subtitles: such a file goes into MKV instead.
-        let mut notes: Vec<String> = Vec::new();
-        let mut file_container = container.clone();
-        if !replace_original {
-            let codecs = ffprobe
-                .as_ref()
-                .and_then(|path| subtitle_codecs(&video.path, path).ok())
-                .unwrap_or_default();
-            file_container = container_for(&container, &codecs).to_string();
-            if file_container != container {
-                notes.push(
-                    tr_str(
-                        "sottotitoli non adatti a MP4: salvato come MKV",
-                        "subtitles do not fit MP4: saved as MKV",
-                    )
-                    .to_string(),
-                );
-            }
-        }
-        let file_profile = profile_for_video(&profile, video.hdr);
-        if video.hdr && file_profile.pixel_format != profile.pixel_format {
-            notes.push(tr_str("HDR: elaborato a 10 bit", "HDR: processed in 10 bit").to_string());
-        }
-        let remaining_seconds: f64 = videos[index + 1..]
-            .iter()
-            .map(|later| later.duration.unwrap_or(0.0))
-            .sum();
-        let destination = if replace_original {
-            match allocate_partial_path(&video.path) {
-                Ok(path) => path,
-                Err(error) => {
-                    let result = ConversionResult::failure(&video.path, &video.path, error);
-                    let _ = sender.send(ConversionMessage::FileCompleted(Box::new(result)));
-                    ctx.request_repaint();
-                    continue;
-                }
-            }
-        } else {
-            match allocate_output_path(&video.path, &destination_dir, &file_container) {
-                Ok(path) => path,
-                Err(error) => {
-                    let result = ConversionResult::failure(&video.path, &video.path, error);
-                    let _ = sender.send(ConversionMessage::FileCompleted(Box::new(result)));
-                    ctx.request_repaint();
-                    continue;
-                }
-            }
-        };
-
-        let _ = sender.send(ConversionMessage::FileStarted {
+        let job = Job {
+            ffmpeg: &ffmpeg,
+            ffprobe: &ffprobe,
+            video,
+            profile: profile_for_video(&profile, video.hdr),
+            destination_dir: &destination_dir,
+            container: &container,
+            replace_original,
             index: index + 1,
             total,
-            source: video.path.clone(),
-            destination: destination.clone(),
-        });
-        ctx.request_repaint();
-
-        let mut result = convert_one(
-            &ffmpeg,
-            &file_profile,
-            video,
-            &destination,
-            (index + 1, total),
-            replace_original,
-            (
-                options.min_saving_percent,
-                remaining_seconds,
-                options.stop_if_larger,
-            ),
-            &cancel,
+            remaining_seconds: videos[index + 1..]
+                .iter()
+                .map(|later| later.duration.unwrap_or(0.0))
+                .sum(),
+            options: &options,
+            cancel: &cancel,
             sender,
             ctx,
-        );
-        if result.success && !notes.is_empty() {
-            result.message = notes.join(" · ");
+        };
+        // Every file has a result, also the one that could not start.
+        let mut result = job.run().unwrap_or_else(|stop| stop.result(&job));
+        if video.hdr && result.success && job.profile.pixel_format != profile.pixel_format {
+            let note = tr_str("HDR: elaborato a 10 bit", "HDR: processed in 10 bit");
+            result.message = join_notes([note.to_string(), result.message]);
         }
         let _ = sender.send(ConversionMessage::FileCompleted(Box::new(result.clone())));
         ctx.request_repaint();
@@ -494,263 +438,439 @@ fn run_conversion(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn convert_one(
-    ffmpeg: &std::path::Path,
-    profile: &ConversionProfile,
-    video: &VideoInfo,
-    destination: &std::path::Path,
-    (file_index, total): (usize, usize),
+fn join_notes(notes: impl IntoIterator<Item = String>) -> String {
+    notes
+        .into_iter()
+        .filter(|note| !note.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// An output still being written. It is deleted when it goes out of scope:
+/// a conversion that fails, whatever the reason, leaves nothing behind.
+struct PartialOutput(PathBuf);
+
+impl Drop for PartialOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Why a file has no result.
+enum Stop {
+    Cancelled,
+    Failed(String),
+    /// Too little saved: the sizes before and, when known, after.
+    Skipped {
+        message: String,
+        before: Option<u64>,
+        after: Option<u64>,
+    },
+}
+
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
+        Stop::Failed(message)
+    }
+}
+
+impl Stop {
+    fn result(self, job: &Job) -> ConversionResult {
+        let source = &job.video.path;
+        let mut result = ConversionResult::failure(source, source, String::new());
+        match self {
+            Stop::Failed(message) => result.message = message,
+            // Whatever was running failed because it was stopped.
+            Stop::Cancelled => {
+                result.message = tr_str("Conversione interrotta", "Conversion stopped").to_string();
+                result.cancelled = true;
+            }
+            Stop::Skipped {
+                message,
+                before,
+                after,
+            } => {
+                result.message = message;
+                result.original_size = before;
+                result.new_size = after;
+                result.skipped = true;
+            }
+        }
+        result
+    }
+}
+
+/// What the encoder left behind.
+struct Encoded {
+    frames: Option<u64>,
+    /// What FFmpeg said about the original while reading it.
+    source_errors: Vec<String>,
+}
+
+/// One file of the queue.
+struct Job<'a> {
+    ffmpeg: &'a std::path::Path,
+    ffprobe: &'a std::path::Path,
+    video: &'a VideoInfo,
+    profile: ConversionProfile,
+    /// Empty: a folder next to each original.
+    destination_dir: &'a std::path::Path,
+    container: &'a str,
     replace_original: bool,
-    (min_saving_percent, remaining_seconds, stop_if_larger): (u8, f64, bool),
-    cancel: &Arc<AtomicBool>,
-    sender: &Sender<ConversionMessage>,
-    ctx: &egui::Context,
-) -> ConversionResult {
-    // Read before anything can replace the original.
-    let original_size = file_size(&video.path);
-    let original_time = std::fs::metadata(&video.path)
-        .and_then(|metadata| metadata.modified())
-        .ok();
-    let started = std::time::Instant::now();
-    let mut command = prepare_command(ffmpeg);
-    command
-        .args(build_ffmpeg_args(profile, &video.path, destination))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    index: usize,
+    total: usize,
+    /// Seconds of video in the files after this one.
+    remaining_seconds: f64,
+    options: &'a ConversionOptions,
+    cancel: &'a AtomicBool,
+    sender: &'a Sender<ConversionMessage>,
+    ctx: &'a egui::Context,
+}
 
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return ConversionResult::failure(
-                &video.path,
-                destination,
-                fotogramma_core::tr!(
-                    "Impossibile avviare ffmpeg: {error}",
-                    "Cannot start ffmpeg: {error}"
-                ),
-            );
-        }
-    };
+impl Job<'_> {
+    fn send(&self, message: ConversionMessage) {
+        let _ = self.sender.send(message);
+        self.ctx.request_repaint();
+    }
 
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let (line_sender, line_receiver) = mpsc::channel::<String>();
-    let reader = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line_sender.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let error_reader = thread::spawn(move || {
-        BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-            .collect::<Vec<String>>()
-    });
-
-    let mut log: VecDeque<String> = VecDeque::new();
-    let mut cancelled = false;
-    // (percent, projected bytes) when the file is stopped for being too big.
-    let mut too_big: Option<(u8, u64)> = None;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            cancelled = true;
-            break;
-        }
-        match line_receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => {
-                let line = line.trim().to_string();
-                if let Some(value) = line.strip_prefix("out_time_ms=") {
-                    if let Some(duration) = video.duration.filter(|value| *value > 0.0) {
-                        let elapsed = value.parse::<f64>().unwrap_or(0.0) / 1_000_000.0;
-                        let percent = ((elapsed / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
-                        let eta = estimate_seconds_left(
-                            elapsed,
-                            started.elapsed().as_secs_f64(),
-                            (duration - elapsed).max(0.0) + remaining_seconds,
-                        );
-                        let _ = sender.send(ConversionMessage::Progress {
-                            index: file_index,
-                            total,
-                            percent,
-                            current_file: video.path.clone(),
-                            eta,
-                        });
-                        ctx.request_repaint();
-                        if stop_if_larger {
-                            if let (Some(before), Some(now)) =
-                                (original_size, file_size(destination))
-                            {
-                                if let Some(projected) =
-                                    fotogramma_core::conversion::heading_for_too_big(
-                                        before,
-                                        now,
-                                        elapsed / duration,
-                                        min_saving_percent,
-                                    )
-                                {
-                                    let _ = child.kill();
-                                    too_big = Some((percent, projected));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                } else if line == "progress=end" {
-                    let _ = sender.send(ConversionMessage::Progress {
-                        index: file_index,
-                        total,
-                        percent: 100,
-                        current_file: video.path.clone(),
-                        eta: None,
-                    });
-                    ctx.request_repaint();
-                } else if !line.is_empty() {
-                    log.push_back(line);
-                    if log.len() > 8 {
-                        log.pop_front();
-                    }
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    fn check_cancelled(&self) -> Result<(), Stop> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(Stop::Cancelled)
+        } else {
+            Ok(())
         }
     }
 
-    let status = child.wait();
-    let _ = reader.join();
-    let stderr_lines = error_reader.join().unwrap_or_default();
-    for line in stderr_lines.into_iter().rev().take(8).rev() {
-        if !line.trim().is_empty() {
-            log.push_back(line);
-            if log.len() > 8 {
-                log.pop_front();
-            }
+    fn run(&self) -> Result<ConversionResult, Stop> {
+        let source = self.video.path.as_path();
+        // Taken before the first read: it has to be the same file at the end.
+        let before = FileStamp::of(source);
+        let original_size = before.map(|stamp| stamp.size);
+        if self.replace_original {
+            check_replaceable(source)?;
         }
-    }
-
-    if cancelled || cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(destination);
-        return ConversionResult {
-            source: video.path.clone(),
-            destination: destination.to_path_buf(),
-            success: false,
-            message: tr_str("Conversione interrotta", "Conversion stopped").to_string(),
-            cancelled: true,
-            verified: false,
-            replaced: false,
-            original_size: None,
-            new_size: None,
-            skipped: false,
+        let streams = read_streams(source, self.ffprobe, Some(self.cancel));
+        self.check_cancelled()?;
+        let streams = streams?;
+        let (container, fallback) = if self.replace_original {
+            (self.video.extension.as_str(), None)
+        } else {
+            container_for(self.container, &streams, self.profile.audio_mode)
         };
-    }
+        let plan = StreamPlan::new(&streams, container, &self.profile.pixel_format);
+        if self.replace_original && !plan.lost.is_empty() {
+            let lost = plan.lost.join(", ");
+            return Err(Stop::Failed(fotogramma_core::tr!(
+                "Originale non modificato: il nuovo file perderebbe {lost}",
+                "Original left unchanged: the new file would lose {lost}"
+            )));
+        }
+        let folder = if self.replace_original {
+            source.parent().unwrap_or(source).to_path_buf()
+        } else {
+            let folder = output_dir_for(source, self.destination_dir);
+            std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+            folder
+        };
+        // The name it will have, for the messages; the file is written under
+        // a temporary one.
+        let announced = if self.replace_original {
+            source.to_path_buf()
+        } else {
+            allocate_output_path(source, &folder, container)?
+        };
+        self.send(ConversionMessage::FileStarted {
+            index: self.index,
+            total: self.total,
+            source: source.to_path_buf(),
+            destination: announced,
+        });
 
-    if let Some((percent, projected)) = too_big {
-        let _ = std::fs::remove_file(destination);
-        let before = original_size.unwrap_or(0);
-        return ConversionResult {
-            source: video.path.clone(),
-            destination: destination.to_path_buf(),
-            success: false,
-            message: fotogramma_core::tr!(
-                "fermato al {}%: il file finirebbe intorno a {} contro {} dell'originale. Originale tenuto. Prova un CRF più alto.",
-                "stopped at {}%: the file would end around {} against {} for the original. Original kept. Try a higher CRF.",
-                percent,
-                fotogramma_core::formatting::format_bytes(Some(projected)),
-                fotogramma_core::formatting::format_bytes(Some(before))
-            ),
+        let partial = PartialOutput(allocate_partial_path(source, &folder, container));
+        let encoded = self.encode(&plan, &partial.0, original_size)?;
+        let new_size = file_size(&partial.0);
+        self.check_saving(original_size, new_size)?;
+
+        let mut notes = Vec::new();
+        notes.extend(fallback.map(str::to_string));
+        notes.extend(plan.summary());
+        let mut result = ConversionResult {
+            source: source.to_path_buf(),
+            destination: source.to_path_buf(),
+            success: true,
+            message: String::new(),
             cancelled: false,
             verified: false,
             replaced: false,
             original_size,
-            new_size: None,
-            skipped: true,
+            new_size,
+            skipped: false,
         };
-    }
 
-    let status = match status {
-        Ok(status) => status,
-        Err(error) => {
-            return ConversionResult::failure(&video.path, destination, error.to_string());
-        }
-    };
-    if !status.success() {
-        let message = if log.is_empty() {
-            fotogramma_core::tr!(
-                "ffmpeg è terminato con codice {}",
-                "ffmpeg exited with code {}",
-                status.code().unwrap_or(-1)
-            )
-        } else {
-            log.iter().cloned().collect::<Vec<_>>().join("\n")
-        };
-        return ConversionResult::failure(&video.path, destination, message);
-    }
-
-    match std::fs::metadata(destination) {
-        Ok(metadata) if metadata.len() > 0 => {}
-        _ => {
-            return ConversionResult::failure(
-                &video.path,
-                destination,
-                tr_str("File di output non creato", "Output file not created").to_string(),
-            );
-        }
-    }
-
-    // Not worth it: keep the original and drop the result.
-    let new_size = file_size(destination);
-    if let (true, Some(before), Some(after)) = (min_saving_percent > 0, original_size, new_size) {
-        let limit = before as f64 * (100.0 - f64::from(min_saving_percent)) / 100.0;
-        if after as f64 > limit {
-            let saved = SpaceChange { before, after };
-            let _ = std::fs::remove_file(destination);
-            return ConversionResult {
-                source: video.path.clone(),
-                destination: destination.to_path_buf(),
-                success: false,
-                message: fotogramma_core::tr!(
-                    "risparmio {} sotto la soglia del {}%: originale tenuto, risultato scartato",
-                    "saving of {} is under the {}% threshold: original kept, result dropped",
-                    saved.signed_percent(),
-                    min_saving_percent
-                ),
-                cancelled: false,
-                verified: false,
-                replaced: false,
-                original_size,
-                new_size,
-                skipped: true,
-            };
-        }
-    }
-
-    if replace_original {
-        let _ = sender.send(ConversionMessage::VerificationStarted {
-            index: file_index,
-            current_file: video.path.clone(),
-        });
-        ctx.request_repaint();
-        let ffprobe = match ffprobe_path() {
-            Ok(path) => path,
-            Err(error) => {
-                return ConversionResult::failure(&video.path, destination, error);
+        if let Some(first) = encoded.source_errors.first() {
+            // The part that could not be read is missing from the new file
+            // too. It is for the user to judge, with both files at hand.
+            let count = encoded.source_errors.len();
+            notes.push(if self.replace_original {
+                fotogramma_core::tr!(
+                    "l’originale ha errori di lettura ({count}): non sostituito, il nuovo file è accanto. {first}",
+                    "the original has read errors ({count}): not replaced, the new file is next to it. {first}"
+                )
+            } else {
+                fotogramma_core::tr!(
+                    "l’originale ha errori di lettura ({count}): controlla il risultato. {first}",
+                    "the original has read errors ({count}): check the result. {first}"
+                )
+            });
+        } else if self.replace_original {
+            self.verify(&streams, &plan, &encoded, &partial.0)?;
+            let (replaced, message) =
+                replace_verified_output(source, &partial.0, before, self.ffprobe);
+            if !replaced {
+                return Err(Stop::Failed(message));
             }
+            result.verified = true;
+            result.replaced = true;
+            result.message = join_notes(std::iter::once(message).chain(notes));
+            return Ok(result);
+        }
+
+        copy_date(source, &partial.0);
+        result.destination = finish_output(&partial.0, source, &folder, container)?;
+        result.message = join_notes(notes);
+        Ok(result)
+    }
+
+    /// Run FFmpeg on the file, reporting progress.
+    fn encode(
+        &self,
+        plan: &StreamPlan,
+        output: &std::path::Path,
+        original_size: Option<u64>,
+    ) -> Result<Encoded, Stop> {
+        let source = self.video.path.as_path();
+        // Matroska wants its covers as files: take them out first.
+        let mut covers = Vec::new();
+        let mut cover_dir = None;
+        if plan.covers_as_files && !plan.covers.is_empty() {
+            let directory =
+                fotogramma_core::paths::PrivateDir::new("covers").map_err(|e| e.to_string())?;
+            covers = (0..plan.covers.len())
+                .map(|position| directory.path().join(format!("cover-{position}")))
+                .collect();
+            let mut command = prepare_command(self.ffmpeg);
+            command.args(cover_args(source, plan, &covers));
+            let done = run_captured(command, None, Some(self.cancel));
+            self.check_cancelled()?;
+            if !done.is_ok_and(|output| output.success) {
+                return Err(Stop::Failed(
+                    tr_str(
+                        "Impossibile leggere le copertine",
+                        "Cannot read the cover pictures",
+                    )
+                    .to_string(),
+                ));
+            }
+            cover_dir = Some(directory);
+        }
+
+        let started = std::time::Instant::now();
+        let mut command = prepare_command(self.ffmpeg);
+        command
+            .args(build_ffmpeg_args(
+                &self.profile,
+                source,
+                output,
+                plan,
+                &covers,
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            fotogramma_core::tr!(
+                "Impossibile avviare ffmpeg: {error}",
+                "Cannot start ffmpeg: {error}"
+            )
+        })?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let (line_sender, line_receiver) = mpsc::channel::<String>();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line_sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let error_reader = thread::spawn(move || read_log(stderr));
+
+        let mut frames = None;
+        // (percent, projected bytes) when the file is stopped for being too big.
+        let mut too_big: Option<(u8, u64)> = None;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                break;
+            }
+            match line_receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    let line = line.trim();
+                    if let Some(value) = line.strip_prefix("frame=") {
+                        frames = value.trim().parse().ok().or(frames);
+                    } else if let Some(value) = line.strip_prefix("out_time_ms=") {
+                        let seconds = value.parse::<f64>().unwrap_or(0.0) / 1_000_000.0;
+                        too_big = self.report(seconds, started, output, original_size);
+                        if too_big.is_some() {
+                            let _ = child.kill();
+                            break;
+                        }
+                    } else if line == "progress=end" {
+                        self.send(ConversionMessage::Progress {
+                            index: self.index,
+                            total: self.total,
+                            percent: 100,
+                            current_file: source.to_path_buf(),
+                            eta: None,
+                        });
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let status = child.wait();
+        let _ = reader.join();
+        let log = error_reader.join().unwrap_or_default();
+        drop(cover_dir);
+
+        self.check_cancelled()?;
+        if let Some((percent, projected)) = too_big {
+            return Err(Stop::Skipped {
+                message: fotogramma_core::tr!(
+                    "fermato al {}%: il file finirebbe intorno a {} contro {} dell'originale. Originale tenuto. Prova un CRF più alto.",
+                    "stopped at {}%: the file would end around {} against {} for the original. Original kept. Try a higher CRF.",
+                    percent,
+                    fotogramma_core::formatting::format_bytes(Some(projected)),
+                    fotogramma_core::formatting::format_bytes(original_size)
+                ),
+                before: original_size,
+                after: None,
+            });
+        }
+        let status = status.map_err(|error| error.to_string())?;
+        if !status.success() {
+            let last: Vec<_> = log.iter().filter(|line| !line.trim().is_empty()).collect();
+            let last = &last[last.len().saturating_sub(8)..];
+            return Err(Stop::Failed(if last.is_empty() {
+                fotogramma_core::tr!(
+                    "ffmpeg è terminato con codice {}",
+                    "ffmpeg exited with code {}",
+                    status.code().unwrap_or(-1)
+                )
+            } else {
+                let lines: Vec<&str> = last.iter().map(|line| line.as_str()).collect();
+                lines.join("\n")
+            }));
+        }
+        if file_size(output).unwrap_or(0) == 0 {
+            return Err(Stop::Failed(
+                tr_str("File di output non creato", "Output file not created").to_string(),
+            ));
+        }
+        Ok(Encoded {
+            frames,
+            source_errors: source_errors(&log),
+        })
+    }
+
+    /// Report how far the encoder is. Returns the percentage and the size it
+    /// is heading for when that is too big to go on.
+    fn report(
+        &self,
+        seconds: f64,
+        started: std::time::Instant,
+        output: &std::path::Path,
+        original_size: Option<u64>,
+    ) -> Option<(u8, u64)> {
+        let duration = self.video.duration.filter(|value| *value > 0.0)?;
+        let percent = ((seconds / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
+        self.send(ConversionMessage::Progress {
+            index: self.index,
+            total: self.total,
+            percent,
+            current_file: self.video.path.clone(),
+            eta: estimate_seconds_left(
+                seconds,
+                started.elapsed().as_secs_f64(),
+                (duration - seconds).max(0.0) + self.remaining_seconds,
+            ),
+        });
+        if !self.options.stop_if_larger {
+            return None;
+        }
+        let projected = fotogramma_core::conversion::heading_for_too_big(
+            original_size?,
+            file_size(output)?,
+            seconds / duration,
+            self.options.min_saving_percent,
+        )?;
+        Some((percent, projected))
+    }
+
+    /// Not worth it: keep the original and drop the result.
+    fn check_saving(&self, before: Option<u64>, after: Option<u64>) -> Result<(), Stop> {
+        let minimum = self.options.min_saving_percent;
+        let (true, Some(original), Some(new)) = (minimum > 0, before, after) else {
+            return Ok(());
         };
-        let verification_started = std::time::Instant::now();
+        let limit = original as f64 * (100.0 - f64::from(minimum)) / 100.0;
+        if new as f64 <= limit {
+            return Ok(());
+        }
+        let saved = SpaceChange {
+            before: original,
+            after: new,
+        };
+        Err(Stop::Skipped {
+            message: fotogramma_core::tr!(
+                "risparmio {} sotto la soglia del {}%: originale tenuto, risultato scartato",
+                "saving of {} is under the {}% threshold: original kept, result dropped",
+                saved.signed_percent(),
+                minimum
+            ),
+            before,
+            after,
+        })
+    }
+
+    fn verify(
+        &self,
+        streams: &[StreamInfo],
+        plan: &StreamPlan,
+        encoded: &Encoded,
+        output: &std::path::Path,
+    ) -> Result<(), Stop> {
+        self.send(ConversionMessage::VerificationStarted {
+            index: self.index,
+            current_file: self.video.path.clone(),
+        });
+        let started = std::time::Instant::now();
         let mut last_sent: Option<std::time::Instant> = None;
-        let (valid, validation_message) = validate_conversion_output_with_progress(
-            video,
-            destination,
-            &ffprobe,
-            ffmpeg,
-            Some(cancel.as_ref()),
+        let valid = validate_conversion_output(
+            self.video,
+            output,
+            &Expected {
+                source_streams: streams,
+                plan,
+                audio: self.profile.audio_mode,
+                frames: encoded.frames,
+            },
+            self.ffprobe,
+            self.ffmpeg,
+            Some(self.cancel),
             &mut |decoded| {
-                let Some(duration) = video.duration.filter(|value| *value > 0.0) else {
+                let Some(duration) = self.video.duration.filter(|value| *value > 0.0) else {
                     return;
                 };
                 // Decoding is fast: a few updates a second are enough.
@@ -758,79 +878,25 @@ fn convert_one(
                     return;
                 }
                 last_sent = Some(std::time::Instant::now());
-                let percent = ((decoded / duration) * 100.0).round().clamp(0.0, 99.0) as u8;
-                let _ = sender.send(ConversionMessage::VerificationProgress {
-                    index: file_index,
-                    percent,
-                    current_file: video.path.clone(),
+                self.send(ConversionMessage::VerificationProgress {
+                    index: self.index,
+                    percent: ((decoded / duration) * 100.0).round().clamp(0.0, 99.0) as u8,
+                    current_file: self.video.path.clone(),
                     eta: estimate_seconds_left(
                         decoded,
-                        verification_started.elapsed().as_secs_f64(),
+                        started.elapsed().as_secs_f64(),
                         (duration - decoded).max(0.0),
                     ),
                 });
-                ctx.request_repaint();
             },
         );
-        if cancel.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(destination);
-            return ConversionResult {
-                source: video.path.clone(),
-                destination: destination.to_path_buf(),
-                success: false,
-                message: tr_str("Conversione interrotta", "Conversion stopped").to_string(),
-                cancelled: true,
-                verified: false,
-                replaced: false,
-                original_size: None,
-                new_size: None,
-                skipped: false,
-            };
-        }
-        if !valid {
-            let _ = std::fs::remove_file(destination);
-            return ConversionResult::failure(
-                &video.path,
-                destination,
-                fotogramma_core::tr!(
-                    "Originale non modificato: {validation_message}",
-                    "Original left unchanged: {validation_message}"
-                ),
-            );
-        }
-        let (replaced, replacement_message) =
-            replace_verified_output(&video.path, destination, &ffprobe);
-        if !replaced {
-            let _ = std::fs::remove_file(destination);
-            return ConversionResult::failure(&video.path, destination, replacement_message);
-        }
-        restore_mtime(original_time, &video.path);
-        return ConversionResult {
-            source: video.path.clone(),
-            destination: video.path.clone(),
-            success: true,
-            message: replacement_message,
-            cancelled: false,
-            verified: true,
-            replaced: true,
-            original_size,
-            new_size: file_size(&video.path),
-            skipped: false,
-        };
-    }
-
-    restore_mtime(original_time, destination);
-    ConversionResult {
-        source: video.path.clone(),
-        destination: destination.to_path_buf(),
-        success: true,
-        message: String::new(),
-        cancelled: false,
-        verified: false,
-        replaced: false,
-        original_size,
-        new_size: file_size(destination),
-        skipped: false,
+        self.check_cancelled()?;
+        valid.map_err(|message| {
+            Stop::Failed(fotogramma_core::tr!(
+                "Originale non modificato: {message}",
+                "Original left unchanged: {message}"
+            ))
+        })
     }
 }
 
@@ -874,8 +940,6 @@ pub fn spawn_update_install(
 ) -> Receiver<InstallMessage> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let directory =
-            std::env::temp_dir().join(format!("fotogramma-update-{}", std::process::id()));
         let mut last_percent = u64::MAX;
         let mut report = |done: u64, total: u64| {
             let percent = (done * 100).checked_div(total).unwrap_or(0);
@@ -885,9 +949,14 @@ pub fn spawn_update_install(
                 ctx.request_repaint();
             }
         };
-        let result = update::download(&release, &directory, &cancel, &mut report)
-            .and_then(|archive| update::stage(&archive, &target));
-        let _ = std::fs::remove_dir_all(&directory);
+        // A folder of its own for every attempt, removed at the end: one that
+        // was cancelled cannot touch the files of the next.
+        let result = fotogramma_core::paths::PrivateDir::new("update")
+            .map_err(|error| error.to_string())
+            .and_then(|directory| {
+                let archive = update::download(&release, directory.path(), &cancel, &mut report)?;
+                update::stage(&archive, &target)
+            });
         let _ = sender.send(match result {
             Ok(staged) => InstallMessage::Staged(staged),
             Err(error) => InstallMessage::Failed(error),
@@ -1017,7 +1086,174 @@ mod tests {
     // ---- real conversions with the new options (skipped without FFmpeg) ----
 
     fn tools() -> Option<(PathBuf, PathBuf)> {
-        Some((ffmpeg_path().ok()?, ffprobe_path().ok()?))
+        let found = ffmpeg_path().ok().zip(ffprobe_path().ok());
+        assert!(
+            found.is_some() || std::env::var_os("FOTOGRAMMA_REQUIRE_TOOLS").is_none(),
+            "FFmpeg not found, but FOTOGRAMMA_REQUIRE_TOOLS is set"
+        );
+        found
+    }
+
+    /// Run a whole batch with the fast profile and return its results.
+    fn batch(videos: Vec<VideoInfo>, replace: bool) -> Vec<ConversionResult> {
+        let receiver = spawn_conversion(
+            videos,
+            fotogramma_core::conversion::profile("fast").unwrap(),
+            PathBuf::new(),
+            "mkv".to_string(),
+            replace,
+            ConversionOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            egui::Context::default(),
+        );
+        while let Ok(message) = receiver.recv_timeout(Duration::from_secs(120)) {
+            if let ConversionMessage::Completed(done) = message {
+                return done;
+            }
+        }
+        panic!("the conversion did not finish");
+    }
+
+    fn names(directory: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn core_fixture(name: &str) -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../core/tests/fixtures")
+            .join(name)
+    }
+
+    /// The case that lost subtitles for good: a track compressed by mkvmerge
+    /// in an original that gets replaced.
+    #[test]
+    fn replacing_keeps_compressed_subtitles_fonts_and_covers() {
+        let Some((_, ffprobe)) = tools() else {
+            return;
+        };
+        let directory = scratch("replace-compressed");
+        let source = directory.join("film.mkv");
+        std::fs::copy(core_fixture("compressed-tracks.mkv"), &source).unwrap();
+        let before = read_streams(&source, &ffprobe, None).unwrap();
+        let video = probe_video(&source, &directory, &ffprobe, None).unwrap();
+        let results = batch(vec![video], true);
+        assert!(results[0].replaced, "{}", results[0].message);
+        assert_eq!(names(&directory), ["film.mkv"]);
+        let after = read_streams(&source, &ffprobe, None).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0].codec, "hevc");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// FFmpeg ends well also when it could not read a part of the original.
+    #[test]
+    fn a_damaged_original_is_never_replaced() {
+        let Some((_, ffprobe)) = tools() else {
+            return;
+        };
+        let directory = scratch("replace-damaged");
+        let source = directory.join("film.mp4");
+        let mut bytes = std::fs::read(core_fixture("mp4-extras.mp4")).unwrap();
+        let middle = bytes.len() / 2;
+        for byte in &mut bytes[middle..middle + 2000] {
+            *byte ^= 0x5a;
+        }
+        std::fs::write(&source, &bytes).unwrap();
+        let video = probe_video(&source, &directory, &ffprobe, None).unwrap();
+        let result = batch(vec![video], true).remove(0);
+        assert!(result.success && !result.replaced, "{}", result.message);
+        assert!(result.message.contains("errori"), "{}", result.message);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(names(&directory), ["film.h265.mp4", "film.mp4"]);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A file that cannot be converted leaves nothing behind that a later
+    /// scan could take for its result, and is in the results like the others.
+    #[test]
+    fn failures_leave_no_file_and_are_all_reported() {
+        let Some((ffmpeg, ffprobe)) = tools() else {
+            return;
+        };
+        let directory = scratch("failures");
+        let good = probe_video(
+            &clip(&ffmpeg, &directory, "good.mp4"),
+            &directory,
+            &ffprobe,
+            None,
+        )
+        .unwrap();
+        let mut webm = good.clone();
+        webm.path = directory.join("other.webm");
+        std::fs::copy(&good.path, &webm.path).unwrap();
+        let mut gone = good.clone();
+        gone.path = directory.join("gone.mp4");
+        // The header is there, the video is not.
+        let mut empty = good.clone();
+        empty.path = directory.join("empty.mp4");
+        std::fs::write(&empty.path, b"nothing in here").unwrap();
+
+        let results = batch(
+            vec![webm.clone(), gone.clone(), empty.clone(), good.clone()],
+            true,
+        );
+        let replaced: Vec<bool> = results.iter().map(|result| result.replaced).collect();
+        assert_eq!(replaced, [false, false, false, true]);
+        assert!(results
+            .iter()
+            .take(3)
+            .all(|result| !result.message.is_empty()));
+        std::fs::remove_file(directory.join("raw.yuv")).unwrap();
+        assert_eq!(names(&directory), ["empty.mp4", "good.mp4", "other.webm"]);
+
+        let results = batch(vec![gone, empty, webm], false);
+        let success: Vec<bool> = results.iter().map(|result| result.success).collect();
+        assert_eq!(success, [false, false, true]);
+        assert_eq!(
+            names(&directory.join("Fotogramma-H265")),
+            ["other.h265.mkv"]
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_stopped_conversion_leaves_no_file() {
+        let Some((ffmpeg, ffprobe)) = tools() else {
+            return;
+        };
+        let directory = scratch("stopped");
+        let source = clip(&ffmpeg, &directory, "a.mp4");
+        let video = probe_video(&source, &directory, &ffprobe, None).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let receiver = spawn_conversion(
+            vec![video],
+            fotogramma_core::conversion::profile("max_quality").unwrap(),
+            PathBuf::new(),
+            "mkv".to_string(),
+            false,
+            ConversionOptions::default(),
+            cancel.clone(),
+            egui::Context::default(),
+        );
+        let mut results = Vec::new();
+        while let Ok(message) = receiver.recv_timeout(Duration::from_secs(60)) {
+            match message {
+                ConversionMessage::FileStarted { .. } => cancel.store(true, Ordering::Relaxed),
+                ConversionMessage::Completed(done) => {
+                    results = done;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(results[0].cancelled);
+        assert!(names(&directory.join("Fotogramma-H265")).is_empty());
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1099,8 +1335,11 @@ mod tests {
         assert!(result.success, "{}", result.message);
         assert_eq!(result.destination.extension().unwrap(), "mkv");
         assert!(result.message.contains("MKV"), "{}", result.message);
-        let codecs = subtitle_codecs(&result.destination, &ffprobe).unwrap();
-        assert_eq!(codecs, vec!["subrip"], "the subtitles are kept");
+        let streams = read_streams(&result.destination, &ffprobe, None).unwrap();
+        assert!(
+            streams.iter().any(|stream| stream.codec == "subrip"),
+            "the subtitles are kept"
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 

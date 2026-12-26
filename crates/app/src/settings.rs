@@ -164,22 +164,37 @@ impl Settings {
         let Some(path) = config_file() else {
             return Self::default();
         };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+        Self::load_from(&path)
+    }
+
+    /// A file that cannot be read as settings is set aside instead of being
+    /// overwritten at the next change: it may hold the user's presets.
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(path, path.with_extension("toml.unreadable"));
+            Self::default()
+        })
     }
 
     pub fn save(&self) {
         let Some(path) = config_file() else {
             return;
         };
+        let _ = self.save_to(&path);
+    }
+
+    /// Through a second file, so a crash never leaves half of the settings.
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(text) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
-        }
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let temporary = path.with_extension("toml.tmp");
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(&temporary, path)
     }
 }
 
@@ -292,5 +307,23 @@ mod tests {
         assert!(parsed.skipped_update.is_empty());
         assert_eq!(parsed.scan_extensions, vec!["mp4", "mkv", "webm"]);
         assert!(parsed.excluded_names.is_empty());
+    }
+
+    #[test]
+    fn unreadable_settings_are_set_aside_not_lost() {
+        let directory = std::env::temp_dir().join(format!("foto-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let file = directory.join("settings.toml");
+        let settings = Settings {
+            directory: "/Films".into(),
+            ..Settings::default()
+        };
+        settings.save_to(&file).unwrap();
+        assert_eq!(Settings::load_from(&file).directory, "/Films");
+        std::fs::write(&file, "presets = [broken").unwrap();
+        assert_eq!(Settings::load_from(&file).directory, "");
+        let aside = std::fs::read_to_string(directory.join("settings.toml.unreadable")).unwrap();
+        assert_eq!(aside, "presets = [broken");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

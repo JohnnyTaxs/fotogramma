@@ -220,7 +220,8 @@ OPZIONI
   -h, --help                    mostra questo aiuto
 
 La cache è condivisa con l'app: una scansione da qui velocizza la prossima nell'app.
-Codici di uscita: 0 ok, 1 ci sono video da convertire (con --fail-if-convert), 2 errore.
+Codici di uscita: 0 ok, 1 ci sono video da convertire (con --fail-if-convert), 2 errore,
+3 elenco incompleto (cartelle non leggibili o sostituzioni interrotte).
 ",
         "fotogramma-cli · find the videos that are not H.265 yet, in a library
 
@@ -245,7 +246,8 @@ OPTIONS
   -h, --help                    show this help
 
 The cache is shared with the app: a scan from here makes the next one in the app fast.
-Exit codes: 0 ok, 1 there are videos to convert (with --fail-if-convert), 2 error.
+Exit codes: 0 ok, 1 there are videos to convert (with --fail-if-convert), 2 error,
+3 incomplete list (folders that cannot be read or interrupted replacements).
 ",
     )
     .to_string()
@@ -274,6 +276,7 @@ fn read_list(
 }
 
 fn run_scan(args: &ScanArgs) -> Result<ExitCode, String> {
+    let mut unreadable_folders = 0;
     let (candidates, root) = match &args.from_list {
         Some(file) => read_list(file, &args.filter)?,
         None => {
@@ -290,6 +293,7 @@ fn run_scan(args: &ScanArgs) -> Result<ExitCode, String> {
                 None,
                 |_, _| {},
                 |path, message| {
+                    unreadable_folders += 1;
                     if !args.quiet {
                         eprintln!("{}: {message}", path.display());
                     }
@@ -325,7 +329,8 @@ fn run_scan(args: &ScanArgs) -> Result<ExitCode, String> {
     }
     if let (Some(cache), Some(file)) = (&cache, &cache_file) {
         // Only a whole folder tells which cached files are gone.
-        cache.finish(&root, args.from_list.is_none() && !outcome.cancelled);
+        let whole = args.from_list.is_none() && !outcome.cancelled && unreadable_folders == 0;
+        cache.finish(&root, whole);
         // A cache that cannot be written only costs speed next time.
         let _ = cache.save(file);
     }
@@ -342,8 +347,17 @@ fn run_scan(args: &ScanArgs) -> Result<ExitCode, String> {
     match &args.output {
         Some(file) => std::fs::write(file, text).map_err(|error| error.to_string())?,
         None => {
-            // A closed pipe (`| head`) is not an error.
-            let _ = std::io::stdout().write_all(text.as_bytes());
+            let mut stdout = std::io::stdout();
+            let written = stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush());
+            match written {
+                // A closed pipe (`| head`) is not an error; a full disk is.
+                Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
         }
     }
     if !args.quiet {
@@ -361,9 +375,15 @@ fn run_scan(args: &ScanArgs) -> Result<ExitCode, String> {
             )
         );
     }
-    Ok(ExitCode::from(u8::from(
-        args.fail_if_convert && summary.to_convert > 0,
-    )))
+    Ok(ExitCode::from(
+        if args.fail_if_convert && summary.to_convert > 0 {
+            1
+        } else if unreadable_folders > 0 {
+            3
+        } else {
+            0
+        },
+    ))
 }
 
 fn main() -> ExitCode {

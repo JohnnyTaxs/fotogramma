@@ -1,8 +1,7 @@
 //! Locate ffmpeg and ffprobe in source, packaged and system installations.
 
-use crate::scanner::process_command;
+use crate::scanner::{process_command, run_captured};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 fn executable_name(name: &str) -> String {
     if cfg!(windows) {
@@ -19,8 +18,9 @@ pub fn executable_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Candidate directories, in order: explicit override, application directory,
-/// the macOS bundle resource folder, and the current working directory.
+/// Candidate directories, in order: explicit override, application directory
+/// and the macOS bundle resource folder. Never the current working directory:
+/// a program left in a folder of videos must not be run.
 pub fn tool_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Ok(value) = std::env::var("FOTOGRAMMA_FFMPEG_DIR") {
@@ -28,15 +28,18 @@ pub fn tool_directories() -> Vec<PathBuf> {
             directories.push(PathBuf::from(value));
         }
     }
-    let executable = executable_dir();
-    directories.push(executable.clone());
-    directories.push(executable.join("bin"));
-    directories.push(executable.join("..").join("Resources").join("bin"));
-    directories.push(executable.join("..").join("Resources"));
-    if let Ok(cwd) = std::env::current_dir() {
-        directories.push(cwd);
-    }
+    directories.extend(own_directories());
     directories
+}
+
+fn own_directories() -> Vec<PathBuf> {
+    let executable = executable_dir();
+    vec![
+        executable.clone(),
+        executable.join("bin"),
+        executable.join("..").join("Resources").join("bin"),
+        executable.join("..").join("Resources"),
+    ]
 }
 
 pub fn find_tool(name: &str) -> Result<PathBuf, String> {
@@ -112,17 +115,12 @@ pub fn prepare_command(tool: &Path) -> std::process::Command {
 
 pub fn ffprobe_version(ffprobe: &Path) -> Option<String> {
     let mut command = prepare_command(ffprobe);
-    command
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.lines().next().map(|line| line.trim().to_string())
+    command.arg("-version");
+    // Asked while the window opens: it must not wait for a stuck disk.
+    let limit = std::time::Duration::from_secs(10);
+    let output = run_captured(command, Some(limit), None).ok()?;
+    let line = output.stdout.lines().next()?.trim().to_string();
+    output.success.then_some(line)
 }
 
 #[cfg(test)]
@@ -141,9 +139,10 @@ mod tests {
 
     #[test]
     fn tool_directories_start_with_the_executable_folder() {
-        let directories = tool_directories();
-        assert!(!directories.is_empty());
+        let directories = own_directories();
         assert_eq!(directories[0], executable_dir());
         assert!(directories.contains(&executable_dir().join("bin")));
+        let here = std::env::current_dir().unwrap();
+        assert!(!directories.contains(&here), "never the working directory");
     }
 }
