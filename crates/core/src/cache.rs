@@ -90,6 +90,7 @@ impl ScanCache {
         }
         let mut video = entry.video.clone();
         inner.seen.insert(key);
+        video.modified = UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos));
         video.relative_path = relative_path(file, root);
         video.folder = crate::scanner::folder_of(&video.relative_path);
         Some(video)
@@ -134,7 +135,15 @@ impl ScanCache {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let file = File {
             version: VERSION,
-            entries: self.lock().entries.values().cloned().collect(),
+            // JSON cannot hold a path that is not valid Unicode: such a file is
+            // probed again next time.
+            entries: self
+                .lock()
+                .entries
+                .values()
+                .filter(|entry| entry.video.path.to_str().is_some())
+                .cloned()
+                .collect(),
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -172,6 +181,7 @@ mod tests {
         let relative = relative_path(path, root);
         VideoInfo {
             hdr: false,
+            modified: None,
             path: crate::scanner::absolute_path(path),
             folder: crate::scanner::folder_of(&relative),
             relative_path: relative,

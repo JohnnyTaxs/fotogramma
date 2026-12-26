@@ -1,7 +1,9 @@
 //! Safe H.265 conversion profiles, output allocation and command generation.
 
 use crate::i18n::tr_str;
+use crate::streams::StreamPlan;
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,17 +154,6 @@ pub fn detect_selection<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option
     found
 }
 
-/// MP4 holds only `mov_text` subtitles. Text subtitles from an MKV (SRT, ASS)
-/// and graphic ones (PGS, DVD) make `ffmpeg` write nothing, so a file that
-/// has any of them goes into MKV even when MP4 was asked for.
-pub fn container_for<'a>(requested: &'a str, subtitle_codecs: &[String]) -> &'a str {
-    if requested == "mp4" && subtitle_codecs.iter().any(|codec| codec != "mov_text") {
-        "mkv"
-    } else {
-        requested
-    }
-}
-
 /// HDR needs more than 8 bits, so an 8-bit preset is raised to 10 bits for an
 /// HDR source: the HDR tags and mastering data are kept by FFmpeg, but not
 /// meaningfully in 8 bits.
@@ -263,98 +254,176 @@ pub fn custom_profile(
     }
 }
 
+/// The conversion command. Every stream of `plan` is mapped by name: the
+/// first video is encoded, the rest is copied. `covers` are the files written
+/// by [`crate::streams::cover_args`], empty when the target is an MP4.
 pub fn build_ffmpeg_args(
     profile: &ConversionProfile,
     source: &Path,
     destination: &Path,
-) -> Vec<String> {
-    let mut args: Vec<String> = ["-n", "-hide_banner", "-loglevel", "error", "-nostats", "-i"]
-        .iter()
-        .map(|value| value.to_string())
-        .collect();
-    args.push(source.to_string_lossy().into_owned());
-    args.extend(
-        ["-map", "0", "-c:v", "libx265", "-preset"]
-            .iter()
-            .map(|value| value.to_string()),
+    plan: &StreamPlan,
+    covers: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    let add = |args: &mut Vec<OsString>, values: &[&str]| {
+        args.extend(values.iter().map(OsString::from));
+    };
+    add(
+        &mut args,
+        &["-n", "-hide_banner", "-loglevel", "error", "-nostats", "-i"],
     );
-    args.push(profile.preset.clone());
-    args.extend(["-crf".to_string(), profile.crf.to_string()]);
-    args.extend(["-pix_fmt".to_string(), profile.pixel_format.clone()]);
+    args.push(source.into());
+    for cover in covers {
+        args.push("-attach".into());
+        args.push(cover.into());
+    }
+    let direct_covers = plan.covers.iter().filter(|_| !plan.covers_as_files);
+    let subtitles = plan.subtitles.iter().map(|(index, _)| index);
+    for index in std::iter::once(&plan.main)
+        .chain(&plan.other_videos)
+        .chain(&plan.audio)
+        .chain(subtitles)
+        .chain(&plan.data)
+        .chain(&plan.attachments)
+        .chain(direct_covers.map(|cover| &cover.index))
+    {
+        add(&mut args, &["-map", &format!("0:{index}")]);
+    }
+    add(&mut args, &["-c", "copy", "-c:v:0", "libx265"]);
+    // Every frame, at its own time. On its own FFmpeg works in steps of the
+    // average frame rate, and drops what falls in between when the rate varies.
+    add(
+        &mut args,
+        &[
+            "-fps_mode:v:0",
+            "passthrough",
+            "-enc_time_base:v:0",
+            "demux",
+        ],
+    );
+    add(&mut args, &["-preset:v:0", &profile.preset]);
+    add(&mut args, &["-crf:v:0", &profile.crf.to_string()]);
+    add(&mut args, &["-pix_fmt:v:0", &profile.pixel_format]);
     if let Some(tune) = profile.tune.as_deref().filter(|value| !value.is_empty()) {
-        args.extend(["-tune".to_string(), tune.to_string()]);
+        add(&mut args, &["-tune:v:0", tune]);
     }
     if let Some(aq_mode) = profile.aq_mode {
-        args.extend(["-x265-params".to_string(), format!("aq-mode={aq_mode}")]);
+        add(
+            &mut args,
+            &["-x265-params:v:0", &format!("aq-mode={aq_mode}")],
+        );
     }
-    match profile.audio_mode {
-        AudioMode::Copy => args.extend(["-c:a".to_string(), "copy".to_string()]),
-        AudioMode::Aac => args.extend([
-            "-c:a".to_string(),
-            "aac".to_string(),
-            "-b:a".to_string(),
-            format!("{}k", profile.audio_bitrate),
-        ]),
+    if profile.audio_mode == AudioMode::Aac {
+        add(
+            &mut args,
+            &[
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", profile.audio_bitrate),
+            ],
+        );
     }
-    args.extend(
-        [
-            "-c:s",
-            "copy",
-            "-c:d",
-            "copy",
-            "-map_metadata",
-            "0",
-            "-map_chapters",
-            "0",
-        ]
-        .iter()
-        .map(|value| value.to_string()),
-    );
-    if destination
-        .to_string_lossy()
-        .to_lowercase()
-        .ends_with(".mp4")
-    {
+    for (position, (_, converted)) in plan.subtitles.iter().enumerate() {
+        if *converted {
+            add(&mut args, &[&format!("-c:s:{position}"), "subrip"]);
+        }
+    }
+    add(&mut args, &["-map_metadata", "0", "-map_chapters", "0"]);
+    for (position, cover) in plan.covers.iter().take(covers.len()).enumerate() {
+        let option = format!("-metadata:s:t:{}", plan.attachments.len() + position);
+        add(
+            &mut args,
+            &[&option, &format!("filename={}", cover.filename)],
+        );
+        add(
+            &mut args,
+            &[&option, &format!("mimetype={}", cover.mimetype)],
+        );
+    }
+    if extension_of(destination) == "mp4" {
         // `hev1` is what FFmpeg writes by default; QuickTime and Safari only
         // play HEVC in MP4 when it is tagged `hvc1`.
-        args.extend([
-            "-tag:v".to_string(),
-            "hvc1".to_string(),
-            "-movflags".to_string(),
-            "+faststart".to_string(),
-        ]);
+        add(&mut args, &["-tag:v:0", "hvc1", "-movflags", "+faststart"]);
     }
-    args.extend(["-progress".to_string(), "pipe:1".to_string()]);
-    args.push(destination.to_string_lossy().into_owned());
+    add(&mut args, &["-progress", "pipe:1"]);
+    args.push(destination.into());
     args
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 /// Where a conversion of `source` puts its result: the folder chosen in the
 /// settings, or a `Fotogramma-H265` folder next to the original.
-pub fn output_dir_for(source: &Path, configured: &str) -> PathBuf {
-    let configured = configured.trim();
-    if configured.is_empty() {
+pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
+    let configured = configured
+        .to_str()
+        .map(|text| Path::new(text.trim()))
+        .unwrap_or(configured);
+    if configured.as_os_str().is_empty() {
         source
             .parent()
-            .map(|parent| parent.join("Fotogramma-H265"))
-            .unwrap_or_else(|| PathBuf::from("Fotogramma-H265"))
+            .unwrap_or(Path::new(""))
+            .join("Fotogramma-H265")
     } else {
-        PathBuf::from(configured)
+        configured.to_path_buf()
     }
 }
 
 /// The file an earlier conversion made from `source`, if it is still in
-/// `output_dir`: `name.h265.mkv` or `name.h265.mp4`, not empty.
+/// `output_dir`. The name is not enough: two shows can both have an `S01E01`,
+/// a folder can hold `film.mp4` and `film.mkv`, and the original can be a
+/// newer edition by now. The date has to match too: a converted file always
+/// gets the one of its original.
 pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
-    let stem = source.file_stem()?.to_string_lossy().into_owned();
-    ["mkv", "mp4"]
-        .iter()
-        .map(|extension| output_dir.join(format!("{stem}.h265.{extension}")))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .map(|metadata| metadata.is_file() && metadata.len() > 0)
-                .unwrap_or(false)
-        })
+    let modified = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
+    let source_time = modified(source);
+    // `film.mp4` and `film.mkv` with one date: whose result is it? Nobody can
+    // say, and calling an original converted when it is not is the worse error.
+    let twin = |extension: &&str| {
+        let other = source.with_extension(extension);
+        !extension_of(source).eq_ignore_ascii_case(extension)
+            && other.is_file()
+            && modified(&other) == source_time
+    };
+    if ["mkv", "mp4", "webm"].iter().any(twin) {
+        return None;
+    }
+    ["mkv", "mp4"].iter().find_map(|extension| {
+        (0..)
+            .map(|counter| output_name(source, output_dir, counter, extension))
+            .take_while(|candidate| candidate.is_file())
+            .find(|candidate| {
+                let filled = std::fs::metadata(candidate).is_ok_and(|data| data.len() > 0);
+                let same_date = || match (source_time, modified(candidate)) {
+                    // FAT keeps the time in steps of two seconds.
+                    (Some(a), Some(b)) => a
+                        .duration_since(b)
+                        .or_else(|_| b.duration_since(a))
+                        .is_ok_and(|gap| gap <= std::time::Duration::from_secs(2)),
+                    _ => false,
+                };
+                filled && same_date()
+            })
+    })
+}
+
+/// `name.h265.mkv`, then `name (1).h265.mkv` and so on. The name is kept as
+/// the system gives it, also when it is not valid Unicode.
+fn output_name(source: &Path, folder: &Path, counter: usize, extension: &str) -> PathBuf {
+    let mut name = source
+        .file_stem()
+        .unwrap_or(OsStr::new("video"))
+        .to_os_string();
+    if counter > 0 {
+        name.push(format!(" ({counter})"));
+    }
+    name.push(format!(".h265.{extension}"));
+    folder.join(name)
 }
 
 /// Never overwrite: choose `name.h265.<container>` and add a counter on collisions.
@@ -366,49 +435,105 @@ pub fn allocate_output_path(
     if container != "mkv" && container != "mp4" {
         return Err(tr_str("Contenitore non supportato", "Unsupported container").to_string());
     }
-    let stem = source
-        .file_stem()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "video".to_string());
-    let suffix = format!(".h265.{container}");
-    let mut candidate = destination_dir.join(format!("{stem}{suffix}"));
-    let mut counter = 1;
-    while candidate.exists() {
-        candidate = destination_dir.join(format!("{stem} ({counter}){suffix}"));
-        counter += 1;
-    }
-    Ok(candidate)
+    Ok((0..)
+        .map(|counter| output_name(source, destination_dir, counter, container))
+        .find(|candidate| !taken(candidate))
+        .expect("a free name"))
 }
 
-/// Allocate a same-filesystem temporary path used only after full validation.
-pub fn allocate_partial_path(source: &Path) -> Result<PathBuf, String> {
-    let extension = source
-        .extension()
-        .map(|value| value.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if extension != "mkv" && extension != "mp4" {
-        return Err(tr_str(
-            "La sostituzione è disponibile solo per file MKV e MP4",
-            "Replacement is only available for MKV and MP4 files",
-        )
-        .to_string());
+/// Whether a name is in use, also by a link that leads nowhere.
+fn taken(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Whether the application can put a conversion in the place of this file.
+pub fn can_replace(source: &Path) -> bool {
+    matches!(extension_of(source).as_str(), "mkv" | "mp4")
+}
+
+/// A temporary name in `folder` for a conversion that is still running. It
+/// gets its final name only once it is complete, so a file left by a crash is
+/// never taken for a result.
+///
+/// The name belongs to this conversion alone: another copy of the application,
+/// also on another computer that shares the folder, must neither write to it
+/// nor delete it.
+pub fn allocate_partial_path(source: &Path, folder: &Path, container: &str) -> PathBuf {
+    (0u32..)
+        .map(|counter| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let id = format!("-{:x}{now:x}{counter:x}", std::process::id());
+            partial_name(source, folder, container, &id)
+        })
+        .find(|candidate| !taken(candidate))
+        .expect("a free name")
+}
+
+/// The temporary name; the preview shows it without `id`, what makes it
+/// unique. Only the start of the original's name is in it, to recognise a
+/// leftover: the whole of a long one would not fit in the 255 bytes that file
+/// systems allow.
+pub fn partial_name(source: &Path, folder: &Path, container: &str, id: &str) -> PathBuf {
+    let stem = source.file_stem().unwrap_or(OsStr::new("video"));
+    let start: String = stem.to_string_lossy().chars().take(40).collect();
+    let mark = crate::scanner::PARTIAL_MARK;
+    folder.join(format!("{}{mark}{id}.{container}", start.trim_end()))
+}
+
+/// Give `from` the name `to` as well, and fail when something has it already:
+/// asking first and moving afterwards would leave a moment for another
+/// program. Where the disk has no links the file is moved, over an empty file
+/// that reserves the name. The first name is left when it could be linked.
+pub(crate) fn link_or_move(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {}
+        done => return done,
     }
-    let stem = source
-        .file_stem()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "video".to_string());
-    let original_suffix = source
-        .extension()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parent = source.parent().unwrap_or_else(|| Path::new("."));
-    let mut candidate = parent.join(format!("{stem}.h265.partial.{original_suffix}"));
-    let mut counter = 1;
-    while candidate.exists() {
-        candidate = parent.join(format!("{stem}.h265.partial-{counter}.{original_suffix}"));
-        counter += 1;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let Err(error) = std::fs::rename(from, to) else {
+        return Ok(());
+    };
+    // A network share can do the move and lose the answer. Look at what is
+    // there, and delete nothing but the empty file made above.
+    let size = |path: &Path| path.symlink_metadata().map(|data| data.len());
+    match (size(from), size(to)) {
+        (Ok(_), Ok(0)) => {
+            let _ = std::fs::remove_file(to);
+            Err(error)
+        }
+        (Err(gone), Ok(1..)) if gone.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
     }
-    Ok(candidate)
+}
+
+/// Give a finished conversion its final name, without ever overwriting.
+pub fn finish_output(
+    partial: &Path,
+    source: &Path,
+    folder: &Path,
+    container: &str,
+) -> Result<PathBuf, String> {
+    let mut tries = 0;
+    loop {
+        let destination = allocate_output_path(source, folder, container)?;
+        match link_or_move(partial, &destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(partial);
+                return Ok(destination);
+            }
+            // Taken a moment ago: the next free name.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                tries += 1;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 /// How much of the way a conversion has to be before its size says anything.
@@ -538,6 +663,19 @@ pub fn recommend_quality(videos: &[crate::scanner::VideoInfo]) -> Option<Recomme
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::streams::{parse_streams, StreamPlan};
+
+    /// The arguments as text, for a file with one video and one audio track.
+    fn build(profile: &ConversionProfile, source: &Path, destination: &Path) -> Vec<String> {
+        let json = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"},
+            {"index":1,"codec_type":"audio","codec_name":"aac"}]}"#;
+        let container = extension_of(destination);
+        let plan = StreamPlan::new(&parse_streams(json).unwrap(), &container, "yuv420p");
+        super::build_ffmpeg_args(profile, source, destination, &plan, &[])
+            .into_iter()
+            .map(|value| value.into_string().unwrap())
+            .collect()
+    }
 
     #[test]
     fn balanced_profile_matches_the_python_defaults() {
@@ -562,15 +700,18 @@ mod tests {
     #[test]
     fn ffmpeg_arguments_never_overwrite_and_keep_every_stream() {
         let balanced = profile("balanced").unwrap();
-        let args = build_ffmpeg_args(
+        let args = build(
             &balanced,
             Path::new("/videos/one.mp4"),
             Path::new("/videos/one.h265.mkv"),
         );
         assert!(args.contains(&"-n".to_string()));
-        assert!(args.windows(2).any(|pair| pair == ["-map", "0"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:v", "libx265"]));
-        assert!(args.windows(2).any(|pair| pair == ["-c:a", "copy"]));
+        assert!(
+            args.windows(2).any(|pair| pair == ["-map", "0:0"])
+                && args.windows(2).any(|pair| pair == ["-map", "0:1"])
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-c:v:0", "libx265"]));
+        assert!(args.windows(2).any(|pair| pair == ["-c", "copy"]));
         assert!(args.windows(2).any(|pair| pair == ["-progress", "pipe:1"]));
         assert!(!args.contains(&"-y".to_string()));
         assert_eq!(args.last().unwrap(), "/videos/one.h265.mkv");
@@ -579,20 +720,20 @@ mod tests {
     #[test]
     fn maximum_quality_adds_x265_parameters() {
         let maximum = profile("max_quality").unwrap();
-        let args = build_ffmpeg_args(
+        let args = build(
             &maximum,
             Path::new("/videos/one.mkv"),
             Path::new("/videos/one.h265.mkv"),
         );
         assert!(args
             .windows(2)
-            .any(|pair| pair == ["-x265-params", "aq-mode=3"]));
+            .any(|pair| pair == ["-x265-params:v:0", "aq-mode=3"]));
     }
 
     #[test]
     fn mp4_destination_adds_faststart() {
         let fast = profile("fast").unwrap();
-        let args = build_ffmpeg_args(
+        let args = build(
             &fast,
             Path::new("/videos/one.mov"),
             Path::new("/videos/one.h265.MP4"),
@@ -601,7 +742,7 @@ mod tests {
             .windows(2)
             .any(|pair| pair == ["-movflags", "+faststart"]));
         assert!(
-            args.windows(2).any(|pair| pair == ["-tag:v", "hvc1"]),
+            args.windows(2).any(|pair| pair == ["-tag:v:0", "hvc1"]),
             "MP4 output is tagged hvc1 so Apple players open it"
         );
     }
@@ -621,17 +762,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn partial_path_is_same_directory_and_rejects_webm() {
+    fn a_link_that_leads_nowhere_keeps_its_name() {
+        let directory = std::env::temp_dir().join(format!("foto-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let link = directory.join("one.h265.mkv");
+        std::os::unix::fs::symlink(directory.join("nowhere"), &link).unwrap();
+        let partial = directory.join("partial");
+        std::fs::write(&partial, b"x").unwrap();
+        let done = finish_output(&partial, Path::new("/one.mkv"), &directory, "mkv").unwrap();
+        assert!(done.ends_with("one (1).h265.mkv") && done.is_file());
+        assert!(link.is_symlink() && !partial.exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_partial_name_never_looks_like_a_result() {
         let source = Path::new("/videos/Tramonto.mkv");
-        let partial = allocate_partial_path(source).unwrap();
-        assert_eq!(partial.parent(), source.parent());
-        assert!(partial
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("Tramonto.h265.partial"));
-        assert!(allocate_partial_path(Path::new("/videos/one.webm")).is_err());
+        let partial = allocate_partial_path(source, Path::new("/out"), "mp4");
+        let text = partial.to_string_lossy().into_owned();
+        assert!(text.contains("Tramonto.h265.partial-") && text.ends_with(".mp4"));
+        let long = PathBuf::from("/videos").join("è".repeat(125) + ".mkv");
+        let name = allocate_partial_path(&long, Path::new("/out"), "mkv");
+        assert!(name.file_name().unwrap().len() < 200);
+        let other = allocate_partial_path(source, Path::new("/out"), "mp4");
+        assert_ne!(partial, other, "two conversions never share a name");
+        assert!(can_replace(source) && can_replace(Path::new("/a.MP4")));
+        assert!(!can_replace(Path::new("/videos/one.webm")));
+    }
+
+    #[test]
+    fn covers_go_into_mkv_as_attached_files() {
+        let json = r#"{"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264"},
+            {"index":1,"codec_type":"subtitle","codec_name":"ass"},
+            {"index":2,"codec_type":"subtitle","codec_name":"mov_text"},
+            {"index":3,"codec_type":"attachment","codec_name":"ttf"},
+            {"index":4,"codec_type":"video","codec_name":"png","disposition":{"attached_pic":1}}]}"#;
+        let plan = StreamPlan::new(&parse_streams(json).unwrap(), "mkv", "yuv420p");
+        let args: Vec<String> = super::build_ffmpeg_args(
+            &profile("fast").unwrap(),
+            Path::new("/a.mkv"),
+            Path::new("/b.mkv"),
+            &plan,
+            &[PathBuf::from("/tmp/cover-0")],
+        )
+        .into_iter()
+        .map(|value| value.into_string().unwrap())
+        .collect();
+        let has = |pair: [&str; 2]| args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
+        assert!(has(["-attach", "/tmp/cover-0"]));
+        assert!(!has(["-map", "0:4"]), "a cover is never a video track");
+        // After the font, which is attachment number 0.
+        assert!(has(["-metadata:s:t:1", "mimetype=image/png"]));
+        assert!(has(["-c:s:1", "subrip"]));
+        assert!(!args.contains(&"-c:s:0".to_string()));
     }
 
     #[test]
@@ -645,12 +832,12 @@ mod tests {
             AudioMode::Aac,
             160,
         );
-        let args = build_ffmpeg_args(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mp4"));
+        let args = build(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mp4"));
         let has = |pair: [&str; 2]| args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
-        assert!(has(["-crf", "22"]));
-        assert!(has(["-preset", "slow"]));
-        assert!(has(["-tune", "grain"]));
-        assert!(has(["-x265-params", "aq-mode=3"]));
+        assert!(has(["-crf:v:0", "22"]));
+        assert!(has(["-preset:v:0", "slow"]));
+        assert!(has(["-tune:v:0", "grain"]));
+        assert!(has(["-x265-params:v:0", "aq-mode=3"]));
         assert!(has(["-c:a", "aac"]));
         assert!(has(["-b:a", "160k"]));
         assert!(has(["-movflags", "+faststart"]));
@@ -659,8 +846,7 @@ mod tests {
     #[test]
     fn every_profile_maps_all_streams_and_never_overwrites() {
         for profile in builtin_profiles() {
-            let args =
-                build_ffmpeg_args(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mkv"));
+            let args = build(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mkv"));
             assert_eq!(
                 args.first().map(String::as_str),
                 Some("-n"),
@@ -668,7 +854,7 @@ mod tests {
                 profile.key
             );
             assert!(
-                args.windows(2).any(|w| w[0] == "-map" && w[1] == "0"),
+                args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:0"),
                 "{}",
                 profile.key
             );
@@ -686,9 +872,9 @@ mod tests {
             AudioMode::Copy,
             128,
         );
-        let args = build_ffmpeg_args(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mkv"));
-        assert!(!args.iter().any(|value| value == "-tune"));
-        assert!(!args.iter().any(|value| value == "-x265-params"));
+        let args = build(&profile, Path::new("/v/a.mkv"), Path::new("/v/a.h265.mkv"));
+        assert!(!args.iter().any(|value| value.starts_with("-tune")));
+        assert!(!args.iter().any(|value| value.starts_with("-x265-params")));
     }
 
     #[test]
@@ -758,19 +944,6 @@ mod tests {
     }
 
     #[test]
-    fn mp4_is_kept_only_when_it_can_hold_the_subtitles() {
-        let codecs = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
-        assert_eq!(container_for("mp4", &[]), "mp4");
-        assert_eq!(container_for("mp4", &codecs(&["mov_text"])), "mp4");
-        assert_eq!(container_for("mp4", &codecs(&["subrip"])), "mkv");
-        assert_eq!(
-            container_for("mp4", &codecs(&["mov_text", "hdmv_pgs_subtitle"])),
-            "mkv"
-        );
-        assert_eq!(container_for("mkv", &codecs(&["subrip"])), "mkv");
-    }
-
-    #[test]
     fn hdr_sources_never_get_an_8_bit_pipeline() {
         let fast = profile("fast").unwrap();
         assert_eq!(fast.pixel_format, "yuv420p");
@@ -784,37 +957,63 @@ mod tests {
     fn the_output_folder_is_the_configured_one_or_next_to_the_original() {
         let source = Path::new("/Media/Show/a.mkv");
         assert_eq!(
-            output_dir_for(source, ""),
+            output_dir_for(source, Path::new("")),
             PathBuf::from("/Media/Show").join("Fotogramma-H265")
         );
         assert_eq!(
-            output_dir_for(source, "  /Volumes/Out "),
+            output_dir_for(source, Path::new("  /Volumes/Out ")),
             PathBuf::from("/Volumes/Out")
         );
     }
 
     #[test]
-    fn an_earlier_result_is_found_in_the_output_folder() {
+    fn an_earlier_result_is_found_and_not_confused_with_another_show() {
         let directory = std::env::temp_dir().join(format!("foto-existing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let source = Path::new("/lib/Show/Episode 1.mkv");
-        assert_eq!(existing_output(source, &directory), None);
-        std::fs::write(directory.join("Episode 1.h265.mp4"), b"").unwrap();
-        assert_eq!(
-            existing_output(source, &directory),
-            None,
-            "an empty file is not a result"
+        let date = |path: &Path, seconds: u64| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let write = |path: &Path, text: &[u8], seconds: u64| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            date(path, seconds);
+        };
+        let (one, two) = (
+            directory.join("One/S01E01.mkv"),
+            directory.join("Two/S01E01.mkv"),
         );
-        std::fs::write(directory.join("Episode 1.h265.mp4"), b"video").unwrap();
+        write(&one, b"x", 1_000_000);
+        write(&two, b"x", 2_000_000);
+        let out = directory.join("out");
+        assert_eq!(existing_output(&one, &out), None);
+        write(&out.join("S01E01.h265.mp4"), b"", 1_000_000);
+        assert_eq!(existing_output(&one, &out), None, "empty is not a result");
+        write(&out.join("S01E01.h265.mp4"), b"video", 1_000_000);
+        write(&out.join("S01E01 (1).h265.mp4"), b"video", 2_000_001);
         assert_eq!(
-            existing_output(source, &directory),
-            Some(directory.join("Episode 1.h265.mp4"))
+            existing_output(&one, &out),
+            Some(out.join("S01E01.h265.mp4"))
         );
         assert_eq!(
-            existing_output(Path::new("/lib/Other.mkv"), &directory),
-            None
+            existing_output(&two, &out),
+            Some(out.join("S01E01 (1).h265.mp4"))
         );
+        // Another film with the same name, or a newer edition of it.
+        let other = directory.join("One/S01E01.mp4");
+        write(&other, b"x", 3_000_000);
+        assert_eq!(existing_output(&other, &out), None);
+        // With the same date, too, nobody can say whose result it is.
+        write(&other, b"x", 1_000_000);
+        assert_eq!(existing_output(&other, &out), None);
+        assert_eq!(existing_output(&one, &out), None);
+        write(&other, b"x", 3_000_000);
+        // Also in the folder next to the original.
+        let own = directory.join("One/Fotogramma-H265");
+        write(&own.join("S01E01.h265.mkv"), b"video", 1_000_000);
+        assert!(existing_output(&one, &own).is_some());
+        assert_eq!(existing_output(&other, &own), None);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -833,6 +1032,7 @@ mod tests {
             height: Some(1080),
             error: None,
             hdr: false,
+            modified: None,
         }
     }
 

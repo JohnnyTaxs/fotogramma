@@ -3,7 +3,7 @@
 #
 # Must run inside an MSYS2 UCRT64 shell with:
 #   make, cmake, mingw-w64-ucrt-x86_64-toolchain, mingw-w64-ucrt-x86_64-nasm,
-#   mingw-w64-ucrt-x86_64-pkgconf
+#   mingw-w64-ucrt-x86_64-pkgconf, mingw-w64-ucrt-x86_64-zlib
 #
 # x265 is built from source (see build_x265.sh) because the MSYS2 package
 # carries all three bit depths and is 22 MB; the application only encodes
@@ -13,9 +13,10 @@
 # any folder without MinGW installed.
 set -euo pipefail
 
-VERSION="${FFMPEG_VERSION:-9.0.2}"
-X265_VERSION="${X265_VERSION:-4.3}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deployment/ffmpeg/versions.sh
+. "$HERE/versions.sh"
+VERSION="$FFMPEG_VERSION"
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${FOTOGRAMMA_FFMPEG_WORK:-$ROOT/deployment/vendor/rust/build}"
 PREFIX="${1:-$WORK/ffmpeg-$VERSION}"
@@ -24,10 +25,8 @@ VENDOR="$ROOT/deployment/vendor/rust/Windows-amd64"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
 mkdir -p "$WORK"
+fetch_source "$FFMPEG_URL" "$FFMPEG_SHA256" "$WORK/ffmpeg-$VERSION.tar.xz"
 if [ ! -d "$SRC" ]; then
-  echo "Downloading FFmpeg $VERSION ..."
-  curl -fL --retry 5 --retry-all-errors -o "$WORK/ffmpeg-$VERSION.tar.xz" \
-    "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
   tar -xf "$WORK/ffmpeg-$VERSION.tar.xz" -C "$WORK"
 fi
 
@@ -51,6 +50,7 @@ cd "$SRC"
   --disable-static \
   --enable-gpl \
   --enable-libx265 \
+  --enable-zlib \
   --enable-ffmpeg \
   --enable-ffprobe \
   --enable-decoder=hevc,h264,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video \
@@ -59,16 +59,16 @@ cd "$SRC"
   --enable-decoder=aac,ac3,eac3,dca,truehd,mlp,opus,vorbis,flac,alac,mp3,mp2 \
   --enable-decoder=pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be \
   --enable-decoder=pcm_s32be,pcm_u8,pcm_alaw,pcm_mulaw \
-  --enable-decoder=subrip,ass,ssa,webvtt,mov_text,hdmv_pgs_subtitle,dvd_subtitle \
-  --enable-decoder=dvb_subtitle,text,eia_608,microdvd,sami \
-  --enable-encoder=libx265,aac,mpeg4,wrapped_avframe,pcm_s16le \
+  --enable-decoder=subrip,ass,ssa,webvtt,movtext \
+  --enable-decoder=png,gif,bmp \
+  --enable-encoder=libx265,aac,mpeg4,subrip,wrapped_avframe,pcm_s16le \
   --enable-demuxer=mov,matroska,rawvideo \
-  --enable-muxer=mov,mp4,matroska,null \
+  --enable-muxer=mov,mp4,matroska,null,streamhash,data \
   --enable-protocol=file,pipe \
   --enable-filter=aformat,anull,aresample,asetpts,atrim,buffer,buffersink \
   --enable-filter=abuffer,abuffersink,copy,format,fps,null,scale,setpts,trim \
   --enable-parser=aac,ac3,av1,dca,flac,h264,hevc,mpegaudio,mpeg4video,mpegvideo \
-  --enable-parser=opus,vorbis,vp3,vp8,vp9 \
+  --enable-parser=opus,vorbis,vp3,vp8,vp9,png \
   --enable-bsf=null
 
 make -j"$JOBS"
@@ -109,5 +109,13 @@ strip --strip-unneeded "$VENDOR/bin/"*.exe "$VENDOR/bin/"*.dll
 
 "$VENDOR/bin/ffmpeg.exe" -hide_banner -version | head -n 1
 "$VENDOR/bin/ffprobe.exe" -hide_banner -version | head -n 1
+collect_sources "$VENDOR"
+# The MinGW runtime and zlib DLLs come from MSYS2 packages, with these licences.
+# A missing folder stops the build: a package without them is not published.
+for name in gcc libwinpthread zlib; do
+  for file in "/ucrt64/share/licenses/$name"/*; do
+    cp "$file" "$VENDOR/licenses/$name-$(basename "$file")"
+  done
+done
 echo "Vendored toolchain: $VENDOR"
 ls -lh "$VENDOR/bin"

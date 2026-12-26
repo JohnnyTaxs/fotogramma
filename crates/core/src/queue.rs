@@ -22,6 +22,33 @@ pub struct PendingQueue {
     pub container: String,
     pub replace_original: bool,
     pub min_saving_percent: u8,
+    /// On by default, like the setting: queues of older versions lack it.
+    #[serde(default = "default_true")]
+    pub stop_if_larger: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Held by the one running copy of the app that owns the queue file, so that
+/// a second window neither offers nor discards the queue of the first. The
+/// system lets go of it when the process ends, however it ends.
+pub struct QueueLock(#[allow(dead_code)] fs::File);
+
+impl QueueLock {
+    /// `None` when another copy has it. `queue` is the queue file.
+    pub fn acquire(queue: &Path) -> Option<Self> {
+        fs::create_dir_all(queue.parent()?).ok()?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(queue.with_extension("lock"))
+            .ok()?;
+        file.try_lock().ok()?;
+        Some(Self(file))
+    }
 }
 
 impl PendingQueue {
@@ -32,15 +59,22 @@ impl PendingQueue {
         container: String,
         replace_original: bool,
         min_saving_percent: u8,
+        stop_if_larger: bool,
     ) -> Self {
         Self {
             version: VERSION,
-            videos,
+            // A path that is not valid Unicode cannot be written in JSON: that
+            // file is left out rather than losing the whole queue.
+            videos: videos
+                .into_iter()
+                .filter(|video| video.path.to_str().is_some())
+                .collect(),
             profile,
             destination_dir,
             container,
             replace_original,
             min_saving_percent,
+            stop_if_larger,
         }
     }
 
@@ -83,6 +117,7 @@ mod tests {
     fn video(path: &Path) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: path.to_path_buf(),
             relative_path: "a.mkv".into(),
             name: "a.mkv".into(),
@@ -118,6 +153,7 @@ mod tests {
             "mkv".into(),
             false,
             10,
+            false,
         );
         let file = directory.join("sub").join("queue.json");
         queue.save(&file).unwrap();
@@ -127,6 +163,7 @@ mod tests {
         assert_eq!(loaded.videos.len(), 2);
         assert_eq!(loaded.profile, profile("balanced").unwrap());
         assert_eq!(loaded.min_saving_percent, 10);
+        assert!(!loaded.stop_if_larger);
         // A file that vanished since cannot be resumed.
         let resumable = loaded.still_present();
         assert_eq!(resumable.videos.len(), 1);
@@ -134,6 +171,18 @@ mod tests {
 
         PendingQueue::remove(&file);
         assert!(PendingQueue::load(&file).is_none());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn only_one_copy_of_the_app_owns_the_queue() {
+        let directory = scratch("lock");
+        let file = directory.join("queue.json");
+        let first = QueueLock::acquire(&file);
+        assert!(first.is_some());
+        assert!(QueueLock::acquire(&file).is_none());
+        drop(first);
+        assert!(QueueLock::acquire(&file).is_some());
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -150,6 +199,7 @@ mod tests {
             "mkv".into(),
             false,
             0,
+            true,
         );
         queue.save(&file).unwrap();
         assert!(PendingQueue::load(&file).is_none(), "nothing left to do");

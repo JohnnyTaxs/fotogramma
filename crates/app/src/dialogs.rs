@@ -2,12 +2,15 @@
 
 use eframe::egui::{self, RichText};
 use fotogramma_core::conversion::{
-    allocate_output_path, allocate_partial_path, build_ffmpeg_args, builtin_profiles,
-    custom_profile, detect_selection, profile as builtin_profile, AudioMode, ConversionProfile,
-    MediaKind, PRESETS,
+    build_ffmpeg_args, builtin_profiles, can_replace, custom_profile, detect_selection,
+    output_dir_for, partial_name, profile as builtin_profile, profile_for_video, AudioMode,
+    ConversionProfile, MediaKind, PRESETS,
 };
 use fotogramma_core::formatting::{codec_label, format_bytes, format_duration, SpaceChange};
 use fotogramma_core::scanner::{ScanFilter, VideoInfo};
+use fotogramma_core::streams::{
+    container_for, parse_streams, read_streams, StreamInfo, StreamPlan,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -49,7 +52,10 @@ pub struct ConversionDialog {
     pub aq: Option<u8>,
     pub audio_index: usize,
     pub container: String,
+    /// Empty: a `Fotogramma-H265` folder next to each original.
     pub destination: String,
+    /// What is inside the first file, for the command preview.
+    pub first_streams: FirstStreams,
     pub replace_original: bool,
     pub options: ConversionOptions,
     /// `list`, `largest` or `smallest`: which files go first.
@@ -67,9 +73,49 @@ pub struct ConversionDialog {
     pub adds_to_queue: bool,
 }
 
+/// The streams of one file, read on another thread: a slow disk must not
+/// freeze the window.
+#[derive(Default)]
+pub struct FirstStreams {
+    path: PathBuf,
+    receiver: Option<Receiver<Vec<StreamInfo>>>,
+    streams: Vec<StreamInfo>,
+}
+
+impl FirstStreams {
+    /// One video and one audio track until the answer is there.
+    fn get(&mut self, path: &Path) -> Vec<StreamInfo> {
+        if self.path != path {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let file = path.to_path_buf();
+            std::thread::spawn(move || {
+                let streams = fotogramma_core::media_tools::ffprobe_path()
+                    .and_then(|ffprobe| read_streams(&file, &ffprobe, None));
+                let _ = sender.send(streams.unwrap_or_default());
+            });
+            self.path = path.to_path_buf();
+            self.receiver = Some(receiver);
+            self.streams.clear();
+        }
+        if let Some(streams) = self.receiver.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.streams = streams;
+            self.receiver = None;
+        }
+        if self.streams.is_empty() {
+            return parse_streams(
+                r#"{"streams":[{"index":0,"codec_type":"video"},
+                    {"index":1,"codec_type":"audio","codec_name":"aac"}]}"#,
+            )
+            .unwrap_or_default();
+        }
+        self.streams.clone()
+    }
+}
+
 pub struct ConversionPlan {
     pub videos: Vec<VideoInfo>,
     pub profile: ConversionProfile,
+    /// Empty: a `Fotogramma-H265` folder next to each original.
     pub destination_dir: PathBuf,
     pub container: String,
     pub replace_original: bool,
@@ -85,12 +131,6 @@ pub enum DialogOutcome {
 
 impl ConversionDialog {
     pub fn new(videos: Vec<VideoInfo>, defaults: &Settings) -> Self {
-        let destination = videos
-            .first()
-            .map(|video| {
-                fotogramma_core::conversion::output_dir_for(&video.path, &defaults.output_dir)
-            })
-            .unwrap_or_else(|| PathBuf::from(defaults.output_dir.trim()));
         let detected = detect_selection(videos.iter().map(|video| video.path.as_path()));
         let balanced = builtin_profile("balanced").expect("balanced profile");
         let mut dialog = Self {
@@ -109,7 +149,8 @@ impl ConversionDialog {
             } else {
                 "mkv".to_string()
             },
-            destination: destination.to_string_lossy().into_owned(),
+            destination: defaults.output_dir.trim().to_string(),
+            first_streams: FirstStreams::default(),
             replace_original: defaults.replace_original,
             options: ConversionOptions {
                 min_saving_percent: defaults.min_saving_percent,
@@ -255,44 +296,10 @@ impl ConversionDialog {
     }
 
     fn plan(&self) -> Result<ConversionPlan, String> {
-        let Some(first) = self.videos.first() else {
-            return Err(tr_str("Nessun video selezionato.", "No video selected.").to_string());
-        };
+        if let Some(problem) = self.problem() {
+            return Err(problem.to_string());
+        }
         let profile = self.current_profile();
-        let (container, destination_dir) = if self.replace_original {
-            let extension = first
-                .path
-                .extension()
-                .map(|value| value.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if extension != "mkv" && extension != "mp4" {
-                return Err(tr_str(
-                    "La sostituzione dell’originale è disponibile solo per MKV e MP4.",
-                    "Replacing the original is only available for MKV and MP4.",
-                )
-                .to_string());
-            }
-            (
-                extension,
-                first
-                    .path
-                    .parent()
-                    .map(|parent| parent.to_path_buf())
-                    .unwrap_or_else(|| PathBuf::from(".")),
-            )
-        } else {
-            if self.destination.trim().is_empty() {
-                return Err(tr_str(
-                    "Scegli una cartella di destinazione.",
-                    "Choose a destination folder.",
-                )
-                .to_string());
-            }
-            (
-                self.container.clone(),
-                PathBuf::from(self.destination.trim()),
-            )
-        };
         let mut videos = self.videos.clone();
         match self.order.as_str() {
             "largest" => videos.sort_by_key(|video| std::cmp::Reverse(video.size.unwrap_or(0))),
@@ -302,54 +309,67 @@ impl ConversionDialog {
         Ok(ConversionPlan {
             videos,
             profile,
-            destination_dir,
-            container,
+            destination_dir: PathBuf::from(self.destination.trim()),
+            container: self.container.clone(),
             replace_original: self.replace_original,
             options: self.options.clone(),
             after: self.after,
         })
     }
 
-    fn preview(&self) -> String {
-        let Some(first) = self.videos.first() else {
-            return tr_str("Nessun video selezionato.", "No video selected.").to_string();
-        };
-        let destination = if self.replace_original {
-            let extension = first
-                .path
-                .extension()
-                .map(|value| value.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if extension != "mkv" && extension != "mp4" {
-                return tr_str(
-                    "La sostituzione dell’originale è disponibile solo per MKV e MP4.",
-                    "Replacing the original is only available for MKV and MP4.",
-                )
-                .to_string();
-            }
-            allocate_partial_path(&first.path).unwrap_or_else(|_| first.path.clone())
-        } else {
-            if self.destination.trim().is_empty() {
-                return tr_str(
-                    "Scegli una cartella di destinazione.",
-                    "Choose a destination folder.",
-                )
-                .to_string();
-            }
-            allocate_output_path(
-                &first.path,
-                Path::new(self.destination.trim()),
-                &self.container,
-            )
-            .unwrap_or_else(PathBuf::from)
-        };
-        let profile = self.current_profile();
-        let args = build_ffmpeg_args(&profile, &first.path, &destination);
-        let mut command = vec!["ffmpeg".to_string()];
-        command.extend(args);
-        command
+    /// Why the conversion cannot start.
+    fn problem(&self) -> Option<&'static str> {
+        if self.videos.is_empty() {
+            return Some(tr_str("Nessun video selezionato.", "No video selected."));
+        }
+        (self.replace_original && self.not_replaceable() == self.videos.len()).then_some(tr_str(
+            "La sostituzione dell’originale è disponibile solo per MKV e MP4.",
+            "Replacing the original is only available for MKV and MP4.",
+        ))
+    }
+
+    /// Files (WebM) that stay as they are when the originals are replaced.
+    fn not_replaceable(&self) -> usize {
+        self.videos
             .iter()
-            .map(|argument| quote(argument))
+            .filter(|video| !can_replace(&video.path))
+            .count()
+    }
+
+    /// The command for the first file, with what the conversion will really
+    /// do: its streams, the container that can hold them, 10 bits for HDR.
+    fn preview(&mut self) -> String {
+        if let Some(problem) = self.problem() {
+            return problem.to_string();
+        }
+        let first = &self.videos[0];
+        let streams = self.first_streams.get(&first.path);
+        let profile = profile_for_video(&self.current_profile(), first.hdr);
+        let (container, folder) = if self.replace_original {
+            (
+                first.extension.as_str(),
+                first.path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            )
+        } else {
+            (
+                container_for(&self.container, &streams, profile.audio_mode).0,
+                output_dir_for(&first.path, Path::new(&self.destination)),
+            )
+        };
+        let plan = StreamPlan::new(&streams, container, &profile.pixel_format);
+        let output = partial_name(&first.path, &folder, container, "");
+        let covers: Vec<PathBuf> = plan
+            .covers
+            .iter()
+            .filter(|_| plan.covers_as_files)
+            .map(|cover| PathBuf::from(&cover.filename))
+            .collect();
+        std::iter::once("ffmpeg".to_string())
+            .chain(
+                build_ffmpeg_args(&profile, &first.path, &output, &plan, &covers)
+                    .iter()
+                    .map(|argument| quote(&argument.to_string_lossy())),
+            )
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -761,6 +781,10 @@ impl ConversionDialog {
                 ui.add_enabled_ui(!self.replace_original, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.destination)
+                            .hint_text(tr_str(
+                                "Fotogramma-H265, accanto a ogni originale",
+                                "Fotogramma-H265, next to each original",
+                            ))
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(destination_field.id);
@@ -789,25 +813,29 @@ impl ConversionDialog {
                     .on_hover_text(
                         tr_str("Scrive prima un file temporaneo, esegue tutti i test e solo dopo sostituisce l’originale con backup di sicurezza", "Writes a temporary file first, runs every test, and only then replaces the original, keeping a safety backup"),
                     );
-        if self.replace_original {
-            if let Some(first) = self.videos.first() {
-                let extension = first
-                    .path
-                    .extension()
-                    .map(|value| value.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                if extension == "mkv" || extension == "mp4" {
-                    self.container = extension;
-                }
-            }
+        let skipped = self.not_replaceable();
+        if self.replace_original && skipped > 0 {
+            ui.label(
+                RichText::new(fotogramma_core::tr!(
+                    "WebM che non si possono sostituire e restano come sono: {skipped}",
+                    "WebM files that cannot be replaced and stay as they are: {skipped}"
+                ))
+                .small()
+                .color(theme::CORAL_HOVER),
+            );
         }
 
         ui.add_space(4.0);
         ui.label(
-            RichText::new(tr_str(
-                "Anteprima del comando FFmpeg",
-                "FFmpeg command preview",
-            ))
+            RichText::new(if self.videos.len() > 1 {
+                fotogramma_core::tr!(
+                    "Anteprima del comando FFmpeg · primo file di {}",
+                    "FFmpeg command preview · first file of {}",
+                    self.videos.len()
+                )
+            } else {
+                tr_str("Anteprima del comando FFmpeg", "FFmpeg command preview").to_string()
+            })
             .strong(),
         );
         let mut preview = self.preview();
@@ -866,11 +894,12 @@ impl ConversionDialog {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if let Err(error) = self.plan() {
-                        ui.label(RichText::new(error).color(theme::ERROR));
+                    let problem = self.problem();
+                    if let Some(problem) = problem {
+                        ui.label(RichText::new(problem).color(theme::ERROR));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_start = self.plan().is_ok();
+                        let can_start = problem.is_none();
                         if ui
                             .add_enabled(
                                 can_start,
@@ -1009,9 +1038,11 @@ pub(crate) fn modal_frame() -> egui::Frame {
 
 pub struct ConversionSession {
     pub receiver: Receiver<ConversionMessage>,
-    pub destination_dir: PathBuf,
     pub replace_original: bool,
     pub cancel: Arc<AtomicBool>,
+    /// After a stop, the batches that were waiting have been dropped; one
+    /// added later is a new wish and runs.
+    pub waiting_dropped: bool,
     pub label: String,
     pub percent: u8,
     pub log: Vec<String>,
@@ -1070,9 +1101,9 @@ impl ConversionSession {
             pause: plan.options.pause.clone(),
             after: plan.after,
             receiver,
-            destination_dir: plan.destination_dir,
             replace_original: plan.replace_original,
             cancel,
+            waiting_dropped: false,
             label: tr_str("Preparazione…", "Preparing…").to_string(),
             percent: 0,
             log: Vec::new(),
@@ -1774,8 +1805,14 @@ pub fn show_close_confirm(ctx: &egui::Context, running: &CloseContext) -> Option
 }
 
 impl ConversionSession {
-    pub fn destination_dir(&self) -> &Path {
-        &self.destination_dir
+    /// Where the last file went: without a chosen folder each one stays near
+    /// its original.
+    pub fn output_folder(&self) -> Option<&Path> {
+        self.results
+            .iter()
+            .rev()
+            .find(|result| result.success)
+            .and_then(|result| result.destination.parent())
     }
 }
 
@@ -2853,12 +2890,12 @@ pub fn show_power_countdown(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fotogramma_core::conversion::build_ffmpeg_args;
     use fotogramma_core::scanner::Category;
 
     fn video(path: &str) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(path),
             relative_path: "a.mkv".into(),
             name: "a.mkv".into(),
@@ -2875,11 +2912,17 @@ mod tests {
     }
 
     fn arguments(dialog: &ConversionDialog) -> Vec<String> {
+        let streams = FirstStreams::default().get(Path::new("/missing/a.mkv"));
         build_ffmpeg_args(
             &dialog.current_profile(),
             Path::new("/in/a.mkv"),
             Path::new("/out/a.h265.mkv"),
+            &StreamPlan::new(&streams, "mkv", "yuv420p"),
+            &[],
         )
+        .into_iter()
+        .map(|value| value.into_string().unwrap())
+        .collect()
     }
 
     fn has(args: &[String], pair: [&str; 2]) -> bool {
@@ -2891,7 +2934,7 @@ mod tests {
         let dialog =
             ConversionDialog::new(vec![video("/Media/Anime/Show/a.mkv")], &Settings::default());
         assert_eq!(dialog.effective_kind(), Some(MediaKind::Anime));
-        assert!(has(&arguments(&dialog), ["-tune", "animation"]));
+        assert!(has(&arguments(&dialog), ["-tune:v:0", "animation"]));
     }
 
     #[test]
@@ -2899,7 +2942,9 @@ mod tests {
         for path in ["/Media/Film/a.mkv", "/Media/Misc/a.mkv"] {
             let dialog = ConversionDialog::new(vec![video(path)], &Settings::default());
             assert!(
-                !arguments(&dialog).iter().any(|value| value == "-tune"),
+                !arguments(&dialog)
+                    .iter()
+                    .any(|value| value.starts_with("-tune")),
                 "{path}"
             );
         }
@@ -2913,10 +2958,12 @@ mod tests {
         };
         let dialog = ConversionDialog::new(vec![video("/Media/Anime/a.mkv")], &settings);
         assert_eq!(dialog.effective_kind(), Some(MediaKind::Live));
-        assert!(!arguments(&dialog).iter().any(|value| value == "-tune"));
+        assert!(!arguments(&dialog)
+            .iter()
+            .any(|value| value.starts_with("-tune")));
         settings.content_type = "anime".to_string();
         let dialog = ConversionDialog::new(vec![video("/Media/Film/a.mkv")], &settings);
-        assert!(has(&arguments(&dialog), ["-tune", "animation"]));
+        assert!(has(&arguments(&dialog), ["-tune:v:0", "animation"]));
     }
 
     #[test]
@@ -2928,7 +2975,7 @@ mod tests {
             };
             for path in ["/Media/Anime/a.mkv", "/Media/Film/a.mkv", "/x/a.mkv"] {
                 let dialog = ConversionDialog::new(vec![video(path)], &settings);
-                assert!(!has(&arguments(&dialog), ["-tune", "film"]));
+                assert!(!has(&arguments(&dialog), ["-tune:v:0", "film"]));
             }
         }
     }
@@ -2936,18 +2983,32 @@ mod tests {
     #[test]
     fn the_default_output_folder_is_used_when_set() {
         let mut settings = Settings::default();
-        let next_to_source = ConversionDialog::new(vec![video("/Media/a.mkv")], &settings);
-        // Compare paths, not strings: Windows joins with a backslash.
-        assert_eq!(
-            PathBuf::from(&next_to_source.destination),
-            PathBuf::from("/Media").join("Fotogramma-H265")
-        );
+        let videos = vec![video("/One/a.mkv"), video("/Two/a.mkv")];
+        // Empty: each file goes next to its own original.
+        let mut dialog = ConversionDialog::new(videos, &settings);
+        assert_eq!(dialog.plan().unwrap().destination_dir, PathBuf::new());
+        let expected = Path::new("/One").join("Fotogramma-H265");
+        assert!(dialog.preview().contains(&*expected.to_string_lossy()) || cfg!(windows));
         settings.output_dir = "  /Volumes/Out  ".to_string();
         let custom = ConversionDialog::new(vec![video("/Media/a.mkv")], &settings);
         assert_eq!(
             PathBuf::from(&custom.destination),
             PathBuf::from("/Volumes/Out")
         );
+    }
+
+    #[test]
+    fn a_webm_does_not_stop_the_replacement_of_the_others() {
+        let settings = Settings {
+            replace_original: true,
+            ..Settings::default()
+        };
+        let videos = vec![video("/a.webm"), video("/b.mkv")];
+        let dialog = ConversionDialog::new(videos, &settings);
+        assert_eq!(dialog.not_replaceable(), 1);
+        assert!(dialog.plan().is_ok());
+        let dialog = ConversionDialog::new(vec![video("/a.webm")], &settings);
+        assert!(dialog.plan().is_err());
     }
 
     #[test]
@@ -3110,7 +3171,7 @@ mod tests {
             (Some(2), 2, "mp4")
         );
         let args = arguments(&dialog);
-        assert!(has(&args, ["-crf", "19"]) && has(&args, ["-tune", "grain"]));
+        assert!(has(&args, ["-crf:v:0", "19"]) && has(&args, ["-tune:v:0", "grain"]));
         assert!(!dialog.load_preset("missing"));
     }
 
@@ -3172,6 +3233,6 @@ mod tests {
         let mut dialog = ConversionDialog::new(vec![video("/Media/a.mkv")], &settings);
         assert_eq!(dialog.presets.len(), 1);
         assert!(dialog.load_preset("Anime 1080p"));
-        assert!(has(&arguments(&dialog), ["-tune", "animation"]));
+        assert!(has(&arguments(&dialog), ["-tune:v:0", "animation"]));
     }
 }

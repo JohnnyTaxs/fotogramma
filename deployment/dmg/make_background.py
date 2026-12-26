@@ -3,7 +3,7 @@
     python3 deployment/dmg/make_background.py
 
 Writes ``background.png`` (660x400) and ``background@2x.png`` (1320x800). The
-icon slots match ``settings.py``: the app at x=165, Applications at x=495.
+icon slots match ``DMG_*_POSITION`` in ``deployment/build_rust.py``: the app at x=165, Applications at x=495.
 """
 
 from __future__ import annotations

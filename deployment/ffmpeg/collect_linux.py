@@ -147,7 +147,7 @@ def main() -> int:
 
     for binary in (destination / "bin" / "ffmpeg", destination / "bin" / "ffprobe"):
         output = run(str(binary), "-hide_banner", "-version")
-        if "version 9." not in output:
+        if "version " not in output:
             raise SystemExit(f"{binary} did not start")
 
     files = []
@@ -163,7 +163,7 @@ def main() -> int:
     manifest = {
         "system": "Linux",
         "machine": os.uname().machine,
-        "ffmpeg": "9.0.2",
+        "ffmpeg": run(str(destination / "bin" / "ffmpeg"), "-version").split()[2],
         "files": files,
     }
     (destination / "manifest.json").write_text(

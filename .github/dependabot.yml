@@ -11,3 +11,15 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: [version-update:semver-major]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
+  - package-ecosystem: pip
+    directory: /deployment
+    schedule:
+      interval: monthly

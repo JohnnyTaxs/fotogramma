@@ -1,0 +1,21 @@
+name: Media source versions
+
+# FFmpeg and x265 are pinned by hash in deployment/ffmpeg/versions.sh, where
+# Dependabot does not look. This fails, and GitHub writes to the owner, when
+# there is something to update.
+on:
+  schedule:
+    - cron: "17 6 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 deployment/check_versions.py

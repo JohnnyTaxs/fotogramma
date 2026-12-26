@@ -82,8 +82,8 @@ impl PowerAction {
 ///
 /// * macOS: a `caffeinate -i -w <pid>` child, which also ends by itself when
 ///   the app does.
-/// * Linux: a `systemd-inhibit` child that sleeps; without systemd nothing
-///   happens.
+/// * Linux: a `systemd-inhibit` child that waits for the app to end, also in
+///   a crash; without systemd nothing happens.
 /// * Windows: `SetThreadExecutionState`, which belongs to the thread that
 ///   calls it, so create the guard on the thread that does the work.
 pub struct SleepGuard {
@@ -140,8 +140,11 @@ fn spawn_inhibitor() -> Option<std::process::Child> {
             "--who=Fotogramma",
             "--why=Converting videos",
             "--mode=block",
-            "sleep",
-            "2147483647",
+            "sh",
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 5; done",
+            "fotogramma",
+            &std::process::id().to_string(),
         ])
         .stdin(std::process::Stdio::null())
         .spawn()

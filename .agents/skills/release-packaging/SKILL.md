@@ -11,7 +11,7 @@ The invariants in `AGENTS.md` still apply (onedir, size budget, verified updates
 
 Windows builds use `deployment/ffmpeg/build_minimal_windows.sh` inside MSYS2 UCRT64. Never substitute the full Homebrew/community FFmpeg archive: it breaks the size budget.
 
-Linux and Windows build x265 with `deployment/ffmpeg/build_x265.sh` (8-bit + 10-bit only, static C++ runtime) instead of installing the distribution package; macOS uses Homebrew's arm64 x265.
+Every system builds x265 with `deployment/ffmpeg/build_x265.sh` (8-bit + 10-bit only). Versions and SHA-256 of both sources are only in `deployment/ffmpeg/versions.sh`: check the signature or digest before writing a new hash. zlib must stay on (compressed MKV subtitles). `build_x265.sh` changes one line of x265 (`m_scratch`, too small for videos narrower than 64 pixels on x86: it crashed): look at it again with every new x265.
 
 ## Build and assets
 
@@ -20,16 +20,17 @@ Linux and Windows build x265 with `deployment/ffmpeg/build_x265.sh` (8-bit + 10-
 - `deployment/ffmpeg/collect_linux.py` sets an `$ORIGIN/../lib` runpath with `patchelf`.
 - macOS archives use `ditto -c -k --sequesterRsrc --keepParent`; `deployment/build_rust.py` extracts the ZIP again and runs `codesign --verify --deep --strict` before publishing.
 - The macOS `Info.plist` embeds the version from `Cargo.toml`.
-- Windows embeds the icon and version through `rust/crates/app/build.rs` (`winresource`).
+- Windows embeds the icon and version through `crates/app/build.rs` (`winresource`).
 
 ## CI/CD and releases
 
 `.github/workflows/build-release.yml` runs on Linux, Windows, and macOS ARM:
 
 - builds the minimal FFmpeg on each platform;
-- runs `cargo test --workspace --locked`;
-- reruns the real pipeline tests against the freshly built tools;
-- packages with `deployment/build_rust.py` and enforces the size budget;
-- on a `v*` tag, publishes through `deployment/create_release.py`.
+- runs clippy and `cargo test --workspace --locked` with those tools (`FOTOGRAMMA_REQUIRE_TOOLS=1`: no silent skip);
+- packages with `deployment/build_rust.py`, which converts real clips with the packaged tools and enforces the size budget;
+- on a `v*` tag, publishes through `deployment/create_release.py`: draft first, public only when every file is there.
 
-The minimal FFmpeg of Linux and Windows is cached on the hash of `deployment/ffmpeg/**`: change a script there and the next run rebuilds it. Third-party actions are pinned to a commit SHA (Dependabot updates them) and the workflow token is read-only except in the release job. Do not add macOS Intel or Forgejo-specific runner configuration. Never print `GITHUB_TOKEN` or `FORGEJO_TOKEN`. Release tags follow SemVer (`v2.0.0`).
+A release always has the licences in each package (`deployment/licenses.py`) and `Fotogramma-media-sources.zip` next to them: FFmpeg and x265 are GPL. The tag must equal the version in `Cargo.toml`. `docs/CICD.md` lists what is pinned and who reports updates.
+
+The minimal FFmpeg is cached on the hash of `deployment/ffmpeg/**`: change a script there and the next run rebuilds it. Third-party actions are pinned to a commit SHA (Dependabot updates them) and the workflow token is read-only except in the release job. Do not add macOS Intel or Forgejo-specific runner configuration. Never print `GITHUB_TOKEN` or `FORGEJO_TOKEN`. Release tags follow SemVer (`v2.0.0`).

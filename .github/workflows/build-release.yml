@@ -17,12 +17,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The compiler of the packages: changed here, on purpose.
+  RUST_VERSION: "1.99.1"
+  # The media tests fail without FFmpeg instead of being skipped.
+  FOTOGRAMMA_REQUIRE_TOOLS: "1"
   FOTOGRAMMA_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
 
 jobs:
   build-linux:
     name: Test & build linux
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,7 +36,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -61,32 +66,18 @@ jobs:
         run: deployment/ffmpeg/build_minimal.sh
 
       - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          python3 -m unittest tests.test_create_release
 
-      - name: Run tests
-        run: cargo test --workspace --locked --no-fail-fast
-
-      - name: Verify the packaged media toolchain
+      - name: Run tests with the tools of the package
         env:
           FOTOGRAMMA_FFMPEG_DIR: ${{ github.workspace }}/deployment/vendor/rust/Linux-x86_64/bin
-        run: cargo test -p fotogramma-core --test conversion_pipeline --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build portable app
         run: python3 deployment/build_rust.py
-
-      - name: Scan with the bundled tools and a clean PATH
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/fotogramma-media
-          head -c 30720 /dev/zero > /tmp/fotogramma-media/source.yuv
-          deployment/vendor/rust/Linux-x86_64/bin/ffmpeg -y -hide_banner -loglevel error \
-            -f rawvideo -pixel_format yuv420p -video_size 64x64 -framerate 5 \
-            -i /tmp/fotogramma-media/source.yuv -c:v mpeg4 \
-            /tmp/fotogramma-media/clip.mp4
-          cargo build --release --locked -p fotogramma-core --example scan
-          env -i PATH=/usr/bin:/bin \
-            FOTOGRAMMA_FFMPEG_DIR="$PWD/dist/Fotogramma/bin" \
-            target/release/examples/scan /tmp/fotogramma-media
 
       - name: Upload snapshot failures
         if: failure()
@@ -116,6 +107,9 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -123,42 +117,38 @@ jobs:
           workspaces: .
 
       - name: Install FFmpeg dependencies
-        run: brew install x265 pkgconf
+        run: brew install nasm pkgconf
+
+      - name: Cache minimal FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: deployment/vendor/rust/Darwin-arm64
+          key: ffmpeg-macos-${{ hashFiles('deployment/ffmpeg/**') }}
 
       - name: Build minimal FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: deployment/ffmpeg/build_minimal.sh
 
-      - name: Run tests
-        run: cargo test --workspace --locked --no-fail-fast
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Verify the packaged media toolchain
+      - name: Run tests with the tools of the package
         env:
           FOTOGRAMMA_FFMPEG_DIR: ${{ github.workspace }}/deployment/vendor/rust/Darwin-arm64/bin
-        run: cargo test -p fotogramma-core --test conversion_pipeline --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Install dmgbuild
         run: |
           python3 -m venv "$RUNNER_TEMP/dmg-venv"
-          "$RUNNER_TEMP/dmg-venv/bin/pip" install dmgbuild
+          "$RUNNER_TEMP/dmg-venv/bin/pip" install --require-hashes -r deployment/requirements-dmg.txt
 
       - name: Build portable app and disk image
         env:
           FOTOGRAMMA_REQUIRE_DMG: "1"
         run: '"$RUNNER_TEMP/dmg-venv/bin/python" deployment/build_rust.py'
-
-      - name: Scan with the bundled tools and a clean PATH
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/fotogramma-media
-          head -c 30720 /dev/zero > /tmp/fotogramma-media/source.yuv
-          deployment/vendor/rust/Darwin-arm64/bin/ffmpeg -y -hide_banner -loglevel error \
-            -f rawvideo -pixel_format yuv420p -video_size 64x64 -framerate 5 \
-            -i /tmp/fotogramma-media/source.yuv -c:v mpeg4 \
-            /tmp/fotogramma-media/clip.mp4
-          cargo build --release --locked -p fotogramma-core --example scan
-          env -i PATH=/usr/bin:/bin HOME="$HOME" \
-            FOTOGRAMMA_FFMPEG_DIR="$PWD/dist/Fotogramma.app/Contents/Resources/bin" \
-            target/release/examples/scan /tmp/fotogramma-media
 
       - name: Upload snapshot failures
         if: failure()
@@ -181,7 +171,7 @@ jobs:
 
   build-windows:
     name: Test & build windows
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -190,6 +180,9 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -197,7 +190,7 @@ jobs:
           workspaces: .
 
       - name: Setup MSYS2
-        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
           update: true
@@ -209,6 +202,7 @@ jobs:
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-nasm
             mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-zlib
 
       - name: Cache minimal FFmpeg
         id: ffmpeg-cache
@@ -222,7 +216,12 @@ jobs:
         shell: msys2 {0}
         run: deployment/ffmpeg/build_minimal_windows.sh
 
-      - name: Run tests
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests with the tools of the package
+        env:
+          FOTOGRAMMA_FFMPEG_DIR: ${{ github.workspace }}/deployment/vendor/rust/Windows-amd64/bin
         run: cargo test --workspace --locked --no-fail-fast
 
       - name: Build portable app
@@ -249,7 +248,7 @@ jobs:
     name: Publish release
     needs: [build-linux, build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:

@@ -28,7 +28,7 @@ use crate::table::{self, FilterCategory, SortState, TableAction};
 use crate::theme;
 use crate::worker::{self, CheckMessage, ScanMessage};
 use fotogramma_core::i18n::{set_lang, tr_str, Lang};
-use fotogramma_core::queue::PendingQueue;
+use fotogramma_core::queue::{PendingQueue, QueueLock};
 use fotogramma_core::update::{self, InstallTarget};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +124,8 @@ pub struct FotogrammaApp {
     egui_ctx: egui::Context,
     /// A queue left over from a run that did not finish.
     resume_offer: Option<PendingQueue>,
+    /// Held while this copy of the app owns the queue file.
+    queue_lock: Option<QueueLock>,
     /// Sleep or shut down when this instant arrives, unless cancelled.
     power_countdown: Option<(PowerAction, Instant)>,
     update_check: Option<Receiver<CheckMessage>>,
@@ -154,6 +156,7 @@ impl FotogrammaApp {
         }
         let (engine_status, engine_ok) = engine_status();
         let directory = settings.directory.clone();
+        let queue_lock = crate::settings::queue_file().and_then(|file| QueueLock::acquire(&file));
         let mut app = Self {
             settings,
             directory,
@@ -206,10 +209,14 @@ impl FotogrammaApp {
             },
             #[cfg(target_os = "macos")]
             egui_ctx: cc.egui_ctx.clone(),
+            // Only the copy that owns the queue file may offer it: with two
+            // windows open it can be the queue the other one is running.
             resume_offer: crate::settings::queue_file()
+                .filter(|_| queue_lock.is_some())
                 .and_then(|file| PendingQueue::load(&file))
                 .map(PendingQueue::still_present)
                 .filter(|queue| !queue.videos.is_empty()),
+            queue_lock,
             power_countdown: None,
             update_check: None,
             update_manual: false,
@@ -245,6 +252,16 @@ impl FotogrammaApp {
             return;
         }
         self.update_manual = manual;
+        if manual && update_check_forbidden() {
+            self.update_notice = Some(dialogs::UpdateNotice::Failed(
+                tr_str(
+                    "Controllo disattivato da FOTOGRAMMA_NO_UPDATE_CHECK.",
+                    "The check is switched off by FOTOGRAMMA_NO_UPDATE_CHECK.",
+                )
+                .to_string(),
+            ));
+            return;
+        }
         if manual {
             self.update_notice = Some(dialogs::UpdateNotice::Checking);
         }
@@ -520,6 +537,16 @@ impl FotogrammaApp {
             );
             return;
         }
+        if self.is_busy() {
+            self.folder_error = Some(
+                tr_str(
+                    "Aspetta la fine della conversione, o interrompila.",
+                    "Wait for the conversion to end, or stop it.",
+                )
+                .to_string(),
+            );
+            return;
+        }
         let directory = self.directory.trim().to_string();
         if directory.is_empty() {
             self.folder_error = Some(
@@ -572,7 +599,7 @@ impl FotogrammaApp {
 
     /// Ask for a list exported earlier and probe its videos again.
     fn import_list(&mut self, ctx: &egui::Context) {
-        if self.scanning {
+        if self.is_busy() {
             return;
         }
         let Some(file) = rfd::FileDialog::new()
@@ -672,6 +699,11 @@ impl FotogrammaApp {
         }
         let mut dialog = ConversionDialog::new(videos, &self.settings);
         dialog.adds_to_queue = self.session.is_some();
+        // What happens at the end is one choice for the whole queue: show the
+        // one already made, which the last batch carries.
+        if let Some(session) = self.session.as_ref().filter(|session| session.is_running()) {
+            dialog.after = self.waiting.last().map_or(session.after, |plan| plan.after);
+        }
         self.conversion_dialog = Some(dialog);
     }
 
@@ -792,6 +824,7 @@ impl FotogrammaApp {
                             replace_original: queue.replace_original,
                             options: crate::worker::ConversionOptions {
                                 min_saving_percent: queue.min_saving_percent,
+                                stop_if_larger: queue.stop_if_larger,
                                 prevent_sleep: self.settings.prevent_sleep,
                                 ..Default::default()
                             },
@@ -853,8 +886,9 @@ impl FotogrammaApp {
                 ProgressAction::Close => close_session = true,
                 ProgressAction::Minimize => self.session_minimized = true,
                 ProgressAction::OpenFolder => {
-                    let destination = session.destination_dir().to_path_buf();
-                    platform::open_folder(&destination);
+                    if let Some(folder) = session.output_folder() {
+                        platform::open_folder(folder);
+                    }
                 }
                 ProgressAction::Cancel | ProgressAction::None => {}
             }
@@ -965,8 +999,19 @@ impl FotogrammaApp {
         self.selected.retain(|path| convertible.contains(path));
     }
 
+    /// The queue file, unless another window of the app is using it.
+    fn owned_queue_file(&mut self) -> Option<PathBuf> {
+        let file = crate::settings::queue_file()?;
+        if self.queue_lock.is_none() {
+            // The other window may have been closed since. A queue it left is
+            // not ours to overwrite: the next start offers it.
+            self.queue_lock = QueueLock::acquire(&file).filter(|_| !file.exists());
+        }
+        self.queue_lock.is_some().then_some(file)
+    }
+
     fn start_conversion(&mut self, mut plan: ConversionPlan, ctx: &egui::Context) {
-        plan.options.queue_file = crate::settings::queue_file();
+        plan.options.queue_file = self.owned_queue_file();
         plan.options.pause = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let receiver = worker::spawn_conversion(
@@ -983,17 +1028,17 @@ impl FotogrammaApp {
         ctx.request_repaint();
     }
 
-    /// The batch that ran has finished: start the next waiting one, or drop the
-    /// waiting ones if the user stopped the queue.
+    /// The batch that ran has finished: start the next waiting one. A stop
+    /// drops the ones that were waiting at that moment, not one added later.
     fn advance_queue(&mut self, ctx: &egui::Context) {
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-        if !session.finished || self.waiting.is_empty() {
-            return;
-        }
-        if session.cancel.load(Ordering::Relaxed) {
+        if session.cancel.load(Ordering::Relaxed) && !session.waiting_dropped {
+            session.waiting_dropped = true;
             self.waiting.clear();
+        }
+        if !session.finished || self.waiting.is_empty() {
             return;
         }
         let previous = self.session.take();
@@ -1102,8 +1147,8 @@ impl FotogrammaApp {
                 ui.add_space(16.0);
                 ui.label(
                     RichText::new(tr_str(
-                        "Solo sul PC · Solo lettura",
-                        "Local only · Read-only",
+                        "Tutto sul tuo computer",
+                        "Everything on your computer",
                     ))
                     .small()
                     .color(theme::MUTED),
@@ -1128,29 +1173,31 @@ impl FotogrammaApp {
             let mut browse = false;
             let mut analyze = false;
             let mut submit = false;
+            let busy = self.is_busy();
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     analyze = ui
                         .add_enabled(
-                            !self.scanning,
+                            !busy,
                             theme::primary_button(tr_str("Analizza libreria", "Scan library")),
                         )
                         .clicked();
                     browse = ui
-                        .add_enabled(
-                            !self.scanning,
-                            theme::secondary_button(tr_str("Sfoglia", "Browse")),
-                        )
+                        .add_enabled(!busy, theme::secondary_button(tr_str("Sfoglia", "Browse")))
                         .clicked();
-                    let edit = ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::TextEdit::singleline(&mut self.directory)
-                            .font(theme::mono(11.0))
-                            .hint_text(tr_str(
-                                "Es. /Filmati oppure D:\\Video",
-                                "E.g. /Movies or D:\\Video",
-                            )),
-                    );
+                    let edit = ui
+                        .add_enabled_ui(!busy, |ui| {
+                            ui.add_sized(
+                                [ui.available_width(), 34.0],
+                                egui::TextEdit::singleline(&mut self.directory)
+                                    .font(theme::mono(11.0))
+                                    .hint_text(tr_str(
+                                        "Es. /Filmati oppure D:\\Video",
+                                        "E.g. /Movies or D:\\Video",
+                                    )),
+                            )
+                        })
+                        .inner;
                     submit = edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                 });
             });
@@ -1450,27 +1497,22 @@ impl FotogrammaApp {
         if self.cancelled || !self.warnings.is_empty() {
             let mut messages = Vec::new();
             if self.cancelled {
-                messages.push(tr_str(
-                    "Analisi interrotta: i risultati sono parziali.",
-                    "Scan stopped: the results are partial.",
-                ));
+                messages.push(
+                    tr_str(
+                        "Analisi interrotta: i risultati sono parziali.",
+                        "Scan stopped: the results are partial.",
+                    )
+                    .to_string(),
+                );
             }
             if !self.warnings.is_empty() {
-                messages.push(tr_str(
-                    "cartelle non accessibili: il riepilogo può essere incompleto.",
-                    "folders not accessible: the summary may be incomplete.",
+                messages.push(fotogramma_core::tr!(
+                    "Avvisi: {} (cartelle non accessibili o sostituzioni interrotte). Passa qui sopra per leggerli.",
+                    "Warnings: {} (folders not accessible or interrupted replacements). Hover here to read them.",
+                    self.warnings.len()
                 ));
             }
-            let text = if self.warnings.is_empty() {
-                messages.join(" ")
-            } else {
-                format!(
-                    "{} {} {}",
-                    messages[0],
-                    self.warnings.len(),
-                    messages.last().unwrap()
-                )
-            };
+            let text = messages.join(" ");
             let response = ui.label(RichText::new(text).color(theme::CORAL_HOVER));
             let tooltip = self
                 .warnings
@@ -1502,6 +1544,23 @@ impl FotogrammaApp {
                 "Everything is converted. Where you did not replace the original, the new file is in the output folder.",
             )
             .to_string()
+        } else if self.summary.compatible == 0 {
+            if self.summary.errors > 0 {
+                tr_str(
+                    "Nessun file leggibile: controlla quelli tra gli errori.",
+                    "No readable file: check the ones among the errors.",
+                )
+                .to_string()
+            } else {
+                String::new()
+            }
+        } else if self.summary.errors > 0 {
+            fotogramma_core::tr!(
+                "Niente da convertire: i file leggibili sono già compatibili ({}). Non leggibili: {}.",
+                "Nothing to convert: the readable files are already compatible ({}). Unreadable: {}.",
+                accepted_summary(&self.settings.accepted_codecs),
+                format_int(self.summary.errors)
+            )
         } else {
             fotogramma_core::tr!(
                 "Tutti i file sono già compatibili ({}): non serve alcuna conversione.",
@@ -1573,8 +1632,8 @@ impl FotogrammaApp {
                         theme::primary_button(tr_str("Converti selezionati", "Convert selected")),
                     )
                     .on_hover_text(tr_str(
-                        "Crea nuovi file H.265 senza modificare gli originali",
-                        "Creates new H.265 files without changing the originals",
+                        "Apre le opzioni: gli originali cambiano solo se scegli di sostituirli",
+                        "Opens the options: the originals change only if you choose to replace them",
                     ))
                     .clicked()
                 {
@@ -1915,7 +1974,12 @@ fn system_locale() -> Option<String> {
 /// The update check is the app's only network request. It never runs in the
 /// automated checks, and `FOTOGRAMMA_NO_UPDATE_CHECK` switches it off.
 fn updates_allowed(args: &Args) -> bool {
-    !cfg!(test) && !args.smoke_test && std::env::var_os("FOTOGRAMMA_NO_UPDATE_CHECK").is_none()
+    !cfg!(test) && !args.smoke_test && !update_check_forbidden()
+}
+
+/// Set by an administrator, for example: not even a check asked by hand.
+fn update_check_forbidden() -> bool {
+    std::env::var_os("FOTOGRAMMA_NO_UPDATE_CHECK").is_some()
 }
 
 fn engine_status() -> (String, bool) {
@@ -2157,6 +2221,7 @@ mod snapshot_tests {
     ) -> VideoInfo {
         VideoInfo {
             hdr: false,
+            modified: None,
             path: PathBuf::from(format!("/Filmati/{name}")),
             relative_path: name.to_string(),
             name: name.to_string(),
@@ -3198,6 +3263,44 @@ mod small_snapshot_tests {
         app.session.as_mut().unwrap().poll();
         app.advance_queue(&ctx);
         assert!(app.waiting.is_empty(), "Stop stops the whole queue");
+
+        // The window of the stopped batch is still open: a batch chosen now
+        // is a new wish, not one of those that were stopped.
+        app.waiting.push(ConversionPlan {
+            videos: Vec::new(),
+            profile: fotogramma_core::conversion::profile("balanced").unwrap(),
+            destination_dir: PathBuf::new(),
+            container: "mkv".to_string(),
+            replace_original: false,
+            options: crate::worker::ConversionOptions::default(),
+            after: PowerAction::Nothing,
+        });
+        app.advance_queue(&ctx);
+        assert!(app.waiting.is_empty());
+        let session = app.session.as_ref().unwrap();
+        assert!(!session.cancel.load(Ordering::Relaxed), "it was started");
+    }
+
+    #[test]
+    fn a_running_conversion_blocks_a_new_scan() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let _lang = lang_guard();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1050.0, 680.0))
+            .build_eframe(demo_app);
+        harness.run();
+        let ctx = harness.ctx.clone();
+        let app = harness.state_mut();
+        let _sender = running_session(app, Vec::new());
+        app.session_minimized = true;
+        app.directory = std::env::temp_dir().to_string_lossy().into_owned();
+        app.start_scan(&ctx);
+        assert!(!app.scanning && !app.videos.is_empty());
+        assert!(app.folder_error.is_some());
+        app.folder_error = None;
+        harness.run_steps(2);
+        let scan = harness.get_by_label("Analizza libreria");
+        assert!(scan.accesskit_node().is_disabled());
     }
 
     #[test]
@@ -3362,6 +3465,7 @@ mod small_snapshot_tests {
         ) -> VideoInfo {
             VideoInfo {
                 hdr: false,
+                modified: None,
                 path: PathBuf::from(format!("/Media/Movies/{folder}/{name}")),
                 relative_path: format!("{folder}/{name}"),
                 name: name.to_string(),
@@ -3408,7 +3512,7 @@ mod small_snapshot_tests {
                 690,
             ),
             video(
-                "Elephants Dream (2006).avi",
+                "Elephants Dream (2006).mkv",
                 "Elephants Dream (2006)",
                 "mpeg4",
                 Category::Convert,
