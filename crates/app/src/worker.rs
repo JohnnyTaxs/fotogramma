@@ -1234,6 +1234,8 @@ mod tests {
         let mut webm = good.clone();
         webm.path = directory.join("other.webm");
         std::fs::copy(&good.path, &webm.path).unwrap();
+        // Not every system keeps the date of a copy.
+        webm.modified = std::fs::metadata(&webm.path).unwrap().modified().ok();
         let mut gone = good.clone();
         gone.path = directory.join("gone.mp4");
         // The header is there, the video is not.

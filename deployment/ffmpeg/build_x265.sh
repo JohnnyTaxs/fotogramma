@@ -54,6 +54,22 @@ if [ ! -d "$SRC" ]; then
   tar -xf "$WORK/x265_$VERSION.tar.gz" -C "$WORK"
 fi
 
+# x265 reserves one number for each 16 pixels of width here, but its x86
+# assembly writes 8 or 16 at a time: a video narrower than 64 pixels corrupts
+# the memory and crashes the encoder (seen with 48x48 in 4.3 and 4.4). Room for
+# one more round of writes is enough. Remove this once x265 does it.
+LOOKAHEAD="$SRC/source/encoder/slicetype.cpp"
+FIXED='m_scratch = X265_MALLOC(int, m_tld[0].widthInCU + 16);'
+if ! grep -qF "$FIXED" "$LOOKAHEAD"; then
+  sed 's/m_scratch = X265_MALLOC(int, m_tld\[0\]\.widthInCU);/m_scratch = X265_MALLOC(int, m_tld[0].widthInCU + 16);/' \
+    "$LOOKAHEAD" > "$LOOKAHEAD.fixed"
+  mv "$LOOKAHEAD.fixed" "$LOOKAHEAD"
+  grep -qF "$FIXED" "$LOOKAHEAD" || {
+    echo "The m_scratch fix no longer applies to x265 $VERSION: check whether it is still needed" >&2
+    exit 1
+  }
+fi
+
 rm -rf "$BUILD"
 mkdir -p "$BUILD/8bit"
 

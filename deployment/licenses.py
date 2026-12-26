@@ -24,7 +24,8 @@ This package also contains:
 
 - FFmpeg, unmodified, built with --enable-gpl and libx265: GNU GPL version 2
   or later.
-- x265, unmodified: GNU GPL version 2 or later.
+- x265, with one line changed by build_x265.sh (a buffer that was too small):
+  GNU GPL version 2 or later.
 - The fonts Outfit and IBM Plex Mono: SIL Open Font License 1.1.
 - Rust crates compiled into the programs: see Rust-crates.txt.
 {extra}
