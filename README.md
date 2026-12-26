@@ -113,21 +113,22 @@ Besides the quality preset, the conversion dialog has a **Content type** menu:
 
 The words it looks for in folder names are `anime`, `animazione`, `animation`, `cartoni`, `cartoon` for anime and `film`, `movie(s)`, `serie`, `series`, `tv`, `telefilm`, `show(s)`, `documentari`, `documentary` for live action. Anime wins when both appear, so `Anime/Film/` and `Anime/Frieren The Movie/` stay anime. Only whole words count (`Filmati` does not match) and the file name is ignored. With a mixed selection nothing is guessed. The audio choice (original or AAC 128/160/256 kbps) applies to every preset.
 
-All streams are mapped with `-map 0`, preserving audio tracks, subtitles, chapters, and compatible metadata. Audio can be kept unchanged or encoded as **AAC 128/160/256 kbps**. MKV is recommended for stream compatibility; MP4 enables `+faststart`.
+The main video is encoded; every other track (audio, subtitles, fonts, covers, further videos) is copied, with chapters and metadata. Audio can be kept unchanged or encoded as **AAC 128/160/256 kbps**. MKV is recommended because it holds almost everything; MP4 enables `+faststart`. MP4 subtitles become SubRip in MKV. What the chosen container cannot hold is named in the result, and the original is then never replaced.
 
 The default output is a new `.h265.mkv` or `.h265.mp4` file with a numeric suffix if needed. **Originals are never overwritten in the default mode.**
 
 ## Verified original replacement
 
-**Replace originals only after full validation** is an explicit option, disabled unless you turn it on in the conversion dialog or make it the default in Settings. When enabled, Fotogramma writes a `.partial` file next to the original and replaces it only after all checks pass:
+Replacing is optional and off by default. The new file is written under a temporary name, and it takes the place of the original only if:
 
-1. Output codec is HEVC.
-2. Duration matches within 1% or 1 second.
-3. Audio, video, subtitle, and data stream counts match.
-4. Full decode succeeds with `ffmpeg -v error -i output -f null -` (the progress window shows its percentage and the time left, and Stop interrupts it).
-5. The replacement passes a final codec check before the temporary backup is deleted.
+1. FFmpeg finished without an error, and without a read error in the original.
+2. The result is HEVC, with the frames that were encoded and the duration of the original.
+3. Every track of the original is there, and the copied ones are identical (same checksum).
+4. The whole result decodes without a single error.
+5. The original did not change meanwhile, and is a regular file, not a link.
+6. The replacement passes a final check before the temporary backup is deleted.
 
-If any check fails, the original remains unchanged. Replacement uses an atomic rename on the same filesystem and a `.fotogramma-backup` file that is removed only after success. The container must match the original extension (MKV or MP4); WebM replacement is not supported.
+If any check fails, the original remains unchanged. If the original itself is damaged, the new file is kept next to it with a note. The swap uses a rename on the same filesystem and a `.fotogramma-backup` file that is removed only after success; if the computer stops in the middle, the next scan reports the backup left behind, and you decide which file to keep. The container must match the original extension (MKV or MP4); WebM replacement is not supported.
 
 ## Requirements
 
@@ -145,8 +146,9 @@ These are choices, not oversights:
 
 - **Software encoding only (x265), no hardware acceleration.** Hardware encoders (VideoToolbox, NVENC, QuickSync, AMF) are much faster but give a worse quality for the same size. Fotogramma is about getting the best H.265 out of a file, so it does not offer them and there is no plan to.
 - **One conversion at a time.** (A queue can be paused, resumed and run in the background, with more batches added behind it, but it never runs in parallel.) The queue is sequential on purpose: x265 already uses every core, and parallel jobs only saturate the CPU and the disk.
-- **Only the first video stream is analyzed** (`v:0`) of `.mp4`, `.mkv`, and `.webm`. A file with several video streams is classified by its first one; the conversion itself keeps every stream (`-map 0`).
+- **Only the first video stream is analyzed** (`v:0`) of `.mp4`, `.mkv`, and `.webm`. A file with several video streams is classified by its first one; the conversion encodes that one and copies the others.
 - **Replacing an original does not work with WebM.** The WebM container only allows VP8, VP9 and AV1 video, so an HEVC result cannot stay a `.webm`: it has to become `.mkv` or `.mp4`. Replacing means swapping the verified result into the original's exact path with a backup, and a different extension would break that guarantee. WebM files can still be converted: the result is a new `.mkv` or `.mp4` next to them, and the original is left alone.
+- **Links are not scanned.** A symbolic link to a video, or to a folder, is skipped: converting or replacing through a link could touch a file outside the library.
 - **Only the batch that is running is saved for a resume.** Batches waiting behind it in the background queue are lost if the app closes (it warns you first).
 - **No macOS notarization.** The app is ad-hoc signed but not notarized (that needs a paid Apple developer account), so Gatekeeper asks you to confirm the first launch.
 - **No macOS Intel build,** and the interface is available in Italian and English only.
@@ -173,7 +175,7 @@ fotogramma-cli scan /path/to/library --exclude-ext webm --exclude NCOP,NCED
 fotogramma-cli scan --from-list library.csv              # read an exported list again
 ```
 
-`--only` is `convert` (default), `compatible`, `error` or `all`; `-f` is `txt`, `csv` or `json`. It shares the scan cache with the app, so a scan from the shell makes the next one in the app fast. The exit code is 0, 1 when `--fail-if-convert` finds something to convert, or 2 on an error. `fotogramma-cli --help` shows the rest.
+`--only` is `convert` (default), `compatible`, `error` or `all`; `-f` is `txt`, `csv` or `json`. It shares the scan cache with the app, so a scan from the shell makes the next one in the app fast. The exit code is 0, 1 when `--fail-if-convert` finds something to convert, 2 on an error, or 3 when the list is incomplete (a folder that cannot be read, or a replacement that was interrupted). `fotogramma-cli --help` shows the rest.
 
 ## Updates
 
@@ -208,7 +210,7 @@ cargo run --release -p fotogramma -- \
   --directory /path/to/videos --scan-on-start --smoke-test
 ```
 
-The application looks for the media tools in the executable folder, `bin/` beside it, the macOS `Resources/bin` folder, the working directory, and finally `PATH`.
+The application looks for the media tools in the executable folder, `bin/` beside it, the macOS `Resources/bin` folder, and finally `PATH`.
 
 ## Usage
 
@@ -233,7 +235,7 @@ The suite covers discovery, probing, classification, presets, FFmpeg arguments, 
 
 The screenshots above are regenerated, in English and from a demo library of Blender's open movies, with `cargo test -p fotogramma readme_screenshots -- --ignored`.
 
-Two optional end-to-end tests convert a generated clip and verify atomic replacement with real FFmpeg binaries. They use the system tools by default, or the packaged minimal tools when `FOTOGRAMMA_FFMPEG_DIR` is set:
+The end-to-end tests convert real clips and verify atomic replacement with real FFmpeg binaries. They use the system tools by default, or the packaged minimal tools when `FOTOGRAMMA_FFMPEG_DIR` is set; without tools they are skipped, unless `FOTOGRAMMA_REQUIRE_TOOLS=1`:
 
 ```bash
 FOTOGRAMMA_FFMPEG_DIR="$PWD/deployment/vendor/rust/Darwin-arm64/bin" \
@@ -322,4 +324,4 @@ The app opens no server and no browser, and your videos and library are never up
 
 Fotogramma itself is released under the **MIT License**. See [`LICENSE`](LICENSE) for the full text, including the warranty disclaimer.
 
-The bundled FFmpeg is built with `--enable-gpl --enable-libx265`, so the distributed media toolchain is covered by GPL v2 or later; the corresponding source is FFmpeg 9.0.2 plus x265, and the build flags are published in `deployment/ffmpeg/`. The application source remains MIT.
+The bundled FFmpeg is built with `--enable-gpl --enable-libx265`, so the distributed media toolchain is covered by GPL v2 or later; every package has a `licenses` folder with the texts, the exact versions and the build options, and every release has `Fotogramma-media-sources.zip` with the FFmpeg and x265 sources and the scripts that build them. The fonts are under the SIL Open Font License. The application source remains MIT.
