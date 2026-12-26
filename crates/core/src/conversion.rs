@@ -290,6 +290,17 @@ pub fn build_ffmpeg_args(
         add(&mut args, &["-map", &format!("0:{index}")]);
     }
     add(&mut args, &["-c", "copy", "-c:v:0", "libx265"]);
+    // Every frame, at its own time. On its own FFmpeg works in steps of the
+    // average frame rate, and drops what falls in between when the rate varies.
+    add(
+        &mut args,
+        &[
+            "-fps_mode:v:0",
+            "passthrough",
+            "-enc_time_base:v:0",
+            "demux",
+        ],
+    );
     add(&mut args, &["-preset:v:0", &profile.preset]);
     add(&mut args, &["-crf:v:0", &profile.crf.to_string()]);
     add(&mut args, &["-pix_fmt:v:0", &profile.pixel_format]);
@@ -364,12 +375,11 @@ pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
 }
 
 /// The file an earlier conversion made from `source`, if it is still in
-/// `output_dir`. In a folder of its own next to the original the name is
-/// enough; in one folder for the whole library two shows can both have an
-/// `S01E01`, so the date has to match too: a converted file always gets the
-/// one of its original.
+/// `output_dir`. The name is not enough: two shows can both have an `S01E01`,
+/// a folder can hold `film.mp4` and `film.mkv`, and the original can be a
+/// newer edition by now. The date has to match too: a converted file always
+/// gets the one of its original.
 pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
-    let own_folder = output_dir.parent() == source.parent();
     let modified = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
     let source_time = modified(source);
     ["mkv", "mp4"].iter().find_map(|extension| {
@@ -386,7 +396,7 @@ pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
                         .is_ok_and(|gap| gap.as_secs() <= 2),
                     _ => false,
                 };
-                filled && (own_folder || same_date())
+                filled && same_date()
             })
     })
 }
@@ -428,20 +438,51 @@ pub fn can_replace(source: &Path) -> bool {
 /// A temporary name in `folder` for a conversion that is still running. It
 /// gets its final name only once it is complete, so a file left by a crash is
 /// never taken for a result.
+///
+/// The name belongs to this conversion alone: another copy of the application,
+/// also on another computer that shares the folder, must neither write to it
+/// nor delete it.
 pub fn allocate_partial_path(source: &Path, folder: &Path, container: &str) -> PathBuf {
-    let stem = source.file_stem().unwrap_or(OsStr::new("video"));
-    (0..)
+    (0u32..)
         .map(|counter| {
-            let mut name = stem.to_os_string();
-            name.push(crate::scanner::PARTIAL_MARK);
-            if counter > 0 {
-                name.push(format!("-{counter}"));
-            }
-            name.push(format!(".{container}"));
-            folder.join(name)
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let id = format!("-{:x}{now:x}{counter:x}", std::process::id());
+            partial_name(source, folder, container, &id)
         })
         .find(|candidate| !candidate.exists())
         .expect("a free name")
+}
+
+/// The temporary name without what makes it unique, for the preview.
+pub fn partial_name(source: &Path, folder: &Path, container: &str, id: &str) -> PathBuf {
+    let mut name = source
+        .file_stem()
+        .unwrap_or(OsStr::new("video"))
+        .to_os_string();
+    name.push(crate::scanner::PARTIAL_MARK);
+    name.push(format!("{id}.{container}"));
+    folder.join(name)
+}
+
+/// Give `from` the name `to` as well, and fail when something has it already:
+/// asking first and moving afterwards would leave a moment for another
+/// program. Where the disk has no links the file is moved, over an empty file
+/// that reserves the name. The first name is left when it could be linked.
+pub(crate) fn link_or_move(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {}
+        done => return done,
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Give a finished conversion its final name, without ever overwriting.
@@ -451,9 +492,18 @@ pub fn finish_output(
     folder: &Path,
     container: &str,
 ) -> Result<PathBuf, String> {
-    let destination = allocate_output_path(source, folder, container)?;
-    std::fs::rename(partial, &destination).map_err(|error| error.to_string())?;
-    Ok(destination)
+    loop {
+        let destination = allocate_output_path(source, folder, container)?;
+        match link_or_move(partial, &destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(partial);
+                return Ok(destination);
+            }
+            // Taken a moment ago: the next free name.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
 }
 
 /// How much of the way a conversion has to be before its size says anything.
@@ -686,7 +736,10 @@ mod tests {
     fn a_partial_name_never_looks_like_a_result() {
         let source = Path::new("/videos/Tramonto.mkv");
         let partial = allocate_partial_path(source, Path::new("/out"), "mp4");
-        assert_eq!(partial, Path::new("/out/Tramonto.h265.partial.mp4"));
+        let text = partial.to_string_lossy().into_owned();
+        assert!(text.contains("Tramonto.h265.partial-") && text.ends_with(".mp4"));
+        let other = allocate_partial_path(source, Path::new("/out"), "mp4");
+        assert_ne!(partial, other, "two conversions never share a name");
         assert!(can_replace(source) && can_replace(Path::new("/a.MP4")));
         assert!(!can_replace(Path::new("/videos/one.webm")));
     }
@@ -898,10 +951,15 @@ mod tests {
             existing_output(&two, &out),
             Some(out.join("S01E01 (1).h265.mp4"))
         );
-        // The folder next to the original belongs to it, whatever the date.
+        // Another film with the same name, or a newer edition of it.
+        let other = directory.join("One/S01E01.mp4");
+        write(&other, b"x", 3_000_000);
+        assert_eq!(existing_output(&other, &out), None);
+        // Also in the folder next to the original.
         let own = directory.join("One/Fotogramma-H265");
-        write(&own.join("S01E01.h265.mkv"), b"video", 5);
+        write(&own.join("S01E01.h265.mkv"), b"video", 1_000_000);
         assert!(existing_output(&one, &own).is_some());
+        assert_eq!(existing_output(&other, &own), None);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

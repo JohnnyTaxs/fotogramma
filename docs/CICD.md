@@ -37,7 +37,7 @@ On a `v*` tag the `release` job downloads every package and calls `deployment/cr
 - refuses to start when a package or the sources archive is missing;
 - opens the release as a draft, with the notes in `docs/releases/<tag>.md` when present;
 - uploads the files and `SHA256SUMS.txt`: the in-app updater refuses a package that is not listed there;
-- publishes the release only when everything is there;
+- publishes the release only when everything is there, and refuses to touch one that is already public;
 - deletes an asset with the same name before uploading, so running a tag again does not duplicate files.
 
 Never print `GITHUB_TOKEN` or `FORGEJO_TOKEN`.

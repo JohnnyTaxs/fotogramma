@@ -402,8 +402,11 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
             "Invalid install location."
         )
     })?;
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|error| {
+    clear_staging(target, &staging);
+    if staging.symlink_metadata().is_ok() {
+        return Err(already_there(&staging));
+    }
+    fs::create_dir(&staging).map_err(|error| {
         tr!(
             "La cartella di installazione non è scrivibile ({error}). Scarica la nuova versione a mano.",
             "The install folder is not writable ({error}). Download the new version by hand."
@@ -427,11 +430,16 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
             ))
         }
     });
-    match result {
-        Ok(staged) => {
-            verify_signature(&staged)?;
-            Ok(staged)
+    // Said now, while the window is still open to say it.
+    let result = result.and_then(|staged| {
+        verify_signature(&staged)?;
+        if !cfg!(target_os = "macos") {
+            check_swap(&target.path, &staged)?;
         }
+        Ok(staged)
+    });
+    match result {
+        Ok(staged) => Ok(staged),
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
             Err(error)
@@ -474,21 +482,34 @@ fn verify_signature(staged: &Path) -> Result<(), String> {
     })
 }
 
+fn already_there(path: &Path) -> String {
+    tr!(
+        "{} esiste già: spostalo o eliminalo prima di aggiornare.",
+        "{} already exists: move or delete it before updating.",
+        path.display()
+    )
+}
+
+/// Remove the staging folder, if it holds nothing but the application's own.
+fn clear_staging(target: &InstallTarget, staging: &Path) {
+    let own = [target.staged_name(), "swap.sh", "__MACOSX", ".DS_Store"];
+    let only_own = fs::read_dir(staging).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .all(|entry| own.iter().any(|name| entry.file_name() == *name))
+    });
+    if only_own && !staging.is_symlink() {
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
 /// Remove what an interrupted update left behind: the staging folder, and the
 /// old copy a swap could not delete (on Windows a file of the program that
 /// just quit can stay locked for a while). Only what is recognised as the
 /// application's own is touched.
 pub fn clean_staging(target: &InstallTarget) {
     if let Some(staging) = target.staging_directory() {
-        let own = [target.staged_name(), "swap.sh", "__MACOSX", ".DS_Store"];
-        let only_own = fs::read_dir(&staging).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .all(|entry| own.iter().any(|name| entry.file_name() == *name))
-        });
-        if only_own && !staging.is_symlink() {
-            let _ = fs::remove_dir_all(staging);
-        }
+        clear_staging(target, &staging);
     }
     let old = old_copy(&target.path);
     if old.is_symlink() || !old.is_dir() {
@@ -499,12 +520,12 @@ pub fn clean_staging(target: &InstallTarget) {
         if old.join("Contents/MacOS").is_dir() && target.path.join("Contents/MacOS").is_dir() {
             let _ = fs::remove_dir_all(old);
         }
-    } else {
+    } else if !old.join(UNFINISHED).exists() {
         // Versions up to 2.13 moved the whole folder here, also the files
         // the user had put in it: those stay.
         let mut own = own_files(&target.path);
         own.extend(own_files(&old));
-        for file in own {
+        for file in own.iter().filter(|file| !passes_a_link(&old, file)) {
             let _ = fs::remove_file(old.join(file));
         }
         remove_empty_folders(&old);
@@ -513,6 +534,19 @@ pub fn clean_staging(target: &InstallTarget) {
 
 /// The list of its own files that a Linux or Windows package carries.
 const FILE_LIST: &str = "package-files.txt";
+
+/// Its presence in the old copy says that a swap did not come to its end: the
+/// files there may be the only ones left, so nothing deletes them.
+const UNFINISHED: &str = ".update-unfinished";
+
+/// Whether a folder on the way from `root` to `file` is a link: what is
+/// behind it is not the application's.
+fn passes_a_link(root: &Path, file: &Path) -> bool {
+    file.ancestors()
+        .skip(1)
+        .take_while(|folder| !folder.as_os_str().is_empty())
+        .any(|folder| root.join(folder).is_symlink())
+}
 
 /// Every file under `root`, as relative paths. Links count as files.
 fn files_under(root: &Path) -> Vec<PathBuf> {
@@ -586,21 +620,56 @@ const SWAP_SCRIPT: &str = r#"#!/bin/sh
 # $5 "1" to start the new version afterwards.
 while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
 old="$2.fotogramma-old"
-# An earlier swap that failed half way: that copy is the only one.
-if [ ! -e "$2" ] && [ -e "$old" ]; then mv "$old" "$2"; fi
-rm -rf "$old"
-if mv "$2" "$old"; then
-  if mv "$3" "$2"; then
-    rm -rf "$old"
-  else
-    mv "$old" "$2"
+swap() {
+  # An earlier swap that failed half way: that copy is the only one.
+  if [ ! -e "$1" ]; then mv "$old" "$1" || return; fi
+  if [ -e "$old" ] || [ -L "$old" ]; then
+    # Only an old copy of the application may go.
+    if [ -L "$old" ] || [ ! -d "$old/Contents/MacOS" ]; then return; fi
+    rm -rf "$old" || return
   fi
-fi
+  mv "$1" "$old" || return
+  if mv "$2" "$1"; then rm -rf "$old"; else mv "$old" "$1"; fi
+}
+swap "$2" "$3"
 rm -rf "$4"
 if [ "$5" = "1" ]; then
   open "$2"
 fi
 "#;
+
+/// Whether every place the new version needs is free or holds a file of the
+/// application. Nothing has moved yet when this fails.
+fn check_swap(installed: &Path, staged: &Path) -> Result<(), String> {
+    let own = own_files(installed);
+    if own.is_empty() {
+        return Err(tr!(
+            "In {} manca {FILE_LIST}: non si sa quali file sono dell’applicazione. Scarica la nuova versione a mano.",
+            "{} has no {FILE_LIST}: it is not known which files belong to the application. Download the new version by hand.",
+            installed.display()
+        ));
+    }
+    for file in own.iter().chain(&files_under(staged)) {
+        let place = installed.join(file);
+        let taken = match place.symlink_metadata() {
+            Ok(data) => data.is_dir() || !own.contains(file),
+            // A folder of the path can be a file.
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if taken || passes_a_link(installed, file) {
+            return Err(tr!(
+                "{} non è dell’applicazione, ma la nuova versione ne ha bisogno: spostalo prima di aggiornare.",
+                "{} does not belong to the application, but the new version needs its place: move it before updating.",
+                place.display()
+            ));
+        }
+    }
+    let old = old_copy(installed);
+    if old.symlink_metadata().is_ok() {
+        return Err(already_there(&old));
+    }
+    Ok(())
+}
 
 /// The swap on Linux and Windows, where the application is a folder of files
 /// and the user may keep others in it, or may have unpacked it into a folder
@@ -639,15 +708,11 @@ fn apply_swap_with(
             "The new version or the installed one is gone."
         ));
     }
+    check_swap(installed, staged)?;
     let old = old_copy(installed);
-    clean_staging_old(&old);
-    if old.exists() {
-        return Err(tr!(
-            "La cartella {} esiste già: spostala prima di aggiornare.",
-            "The folder {} already exists: move it before updating.",
-            old.display()
-        ));
-    }
+    fs::create_dir(&old)
+        .and_then(|()| fs::write(old.join(UNFINISHED), ""))
+        .map_err(|error| format!("{}: {error}", old.display()))?;
     // Files of the old version that the new one no longer has go too.
     let mut leaving = own_files(installed);
     leaving.extend(new_files.iter().cloned());
@@ -682,12 +747,28 @@ fn apply_swap_with(
         done.push((from, to));
     }
     if let Err(error) = result {
+        let mut undone = true;
         for (from, to) in done.iter().rev() {
-            let _ = fs::rename(to, from);
+            // What still holds a file now may let go of it in a moment.
+            undone &= (0..tries.clamp(1, 40)).any(|attempt| {
+                if attempt > 0 {
+                    std::thread::sleep(delay);
+                }
+                fs::rename(to, from).is_ok()
+            });
         }
-        remove_empty_folders(&old);
-        return Err(error);
+        if undone {
+            let _ = fs::remove_file(old.join(UNFINISHED));
+            remove_empty_folders(&old);
+            return Err(error);
+        }
+        return Err(tr!(
+            "{error}. Non tutto è tornato al suo posto: i file mancanti sono in {}",
+            "{error}. Not everything could be put back: the missing files are in {}",
+            old.display()
+        ));
     }
+    let _ = fs::remove_file(old.join(UNFINISHED));
 
     if relaunch {
         let executable = installed.join(format!("fotogramma{}", std::env::consts::EXE_SUFFIX));
@@ -701,16 +782,6 @@ fn apply_swap_with(
     remove_with_retries(&old, tries.min(40), delay);
     remove_with_retries(staging, tries.min(40), delay);
     Ok(())
-}
-
-/// An empty old copy is no obstacle.
-fn clean_staging_old(old: &Path) {
-    if old.is_dir() && !old.is_symlink() {
-        for file in own_files(old) {
-            let _ = fs::remove_file(old.join(file));
-        }
-        remove_empty_folders(old);
-    }
 }
 
 /// Entry point of the helper process: `fotogramma --apply-update <pid>
@@ -1036,6 +1107,7 @@ mod tests {
         fs::create_dir_all(&installed).unwrap();
         fs::create_dir_all(&staged).unwrap();
         fs::write(installed.join("version"), "old").unwrap();
+        fs::write(installed.join(FILE_LIST), "version\n").unwrap();
         fs::write(staged.join("version"), "new").unwrap();
         apply_swap_with(&installed, &staged, &staging, false, 2, Duration::ZERO).unwrap();
         assert_eq!(
@@ -1115,6 +1187,87 @@ mod tests {
         assert_eq!(read("bin/my-script"), "mine");
         assert!(!installed.join("lib/libgone.so").exists());
         assert!(!old_copy(&installed).exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn apply_swap_refuses_a_place_taken_by_something_else() {
+        let directory = scratch("apply-taken");
+        let installed = directory.join("Fotogramma");
+        let staging = directory.join(".fotogramma-update");
+        let staged = staging.join("Fotogramma");
+        let write = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let list = format!("fotogramma\n{FILE_LIST}\n");
+        let prepare = || {
+            let _ = fs::remove_dir_all(&installed);
+            write(installed.join("fotogramma"), "old");
+            write(installed.join(FILE_LIST), &list);
+        };
+        write(staged.join("fotogramma"), "new");
+        write(staged.join("bin/tool"), "new");
+        let refused = || {
+            let done = apply_swap_with(&installed, &staged, &staging, false, 2, Duration::ZERO);
+            assert!(done.is_err());
+            let program = fs::read_to_string(installed.join("fotogramma")).unwrap();
+            assert_eq!(program, "old", "nothing has moved");
+            assert!(!old_copy(&installed).exists());
+        };
+        let mine = |file: &str| assert_eq!(fs::read_to_string(installed.join(file)).unwrap(), "x");
+
+        prepare();
+        write(installed.join("bin/tool"), "x");
+        refused();
+        mine("bin/tool");
+
+        prepare();
+        write(installed.join("bin/tool/film.mkv"), "x");
+        refused();
+        mine("bin/tool/film.mkv");
+
+        prepare();
+        write(installed.join("bin"), "x");
+        refused();
+        mine("bin");
+
+        // No list: whose are the files?
+        prepare();
+        fs::remove_file(installed.join(FILE_LIST)).unwrap();
+        refused();
+
+        #[cfg(unix)]
+        {
+            prepare();
+            write(directory.join("elsewhere/tool"), "x");
+            let link = installed.join("bin");
+            std::os::unix::fs::symlink(directory.join("elsewhere"), &link).unwrap();
+            refused();
+            mine("bin/tool");
+            // Not even when the list names it.
+            write(installed.join(FILE_LIST), &format!("{list}bin/tool\n"));
+            refused();
+            mine("bin/tool");
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn an_unfinished_swap_keeps_the_old_files() {
+        let directory = scratch("unfinished");
+        let installed = directory.join("Fotogramma");
+        let old = old_copy(&installed);
+        for root in [&installed, &old] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join(FILE_LIST), format!("fotogramma\n{FILE_LIST}\n")).unwrap();
+        }
+        fs::write(old.join("fotogramma"), "the only one").unwrap();
+        fs::write(old.join(UNFINISHED), "").unwrap();
+        clean_staging(&InstallTarget {
+            path: installed.clone(),
+        });
+        assert!(old.join("fotogramma").exists());
         let _ = fs::remove_dir_all(&directory);
     }
 

@@ -12,8 +12,8 @@ use fotogramma_core::i18n::tr_str;
 use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, prepare_command};
 use fotogramma_core::queue::PendingQueue;
 use fotogramma_core::scanner::{
-    common_folder, discover_videos_filtered, probe_videos_cached, run_captured, DiscoveryWarning,
-    ScanFilter, VideoInfo,
+    common_folder, discover_videos_filtered, probe_video, probe_videos_cached, run_captured,
+    DiscoveryWarning, ScanFilter, VideoInfo,
 };
 use fotogramma_core::streams::{container_for, cover_args, read_streams, StreamInfo, StreamPlan};
 use fotogramma_core::update::{self, InstallTarget, Release};
@@ -400,10 +400,23 @@ fn run_conversion(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        // What the scan said may be old by now, above all in a resumed queue.
+        let before = FileStamp::of(&video.path);
+        let folder = video.path.parent().unwrap_or(&video.path);
+        let video = &match probe_video(&video.path, folder, &ffprobe, Some(&cancel)) {
+            Ok(now) if now.error.is_none() => VideoInfo {
+                // More bits never do harm.
+                hdr: video.hdr || now.hdr,
+                duration: now.duration,
+                ..video.clone()
+            },
+            _ => video.clone(),
+        };
         let job = Job {
             ffmpeg: &ffmpeg,
             ffprobe: &ffprobe,
             video,
+            before,
             profile: profile_for_video(&profile, video.hdr),
             destination_dir: &destination_dir,
             container: &container,
@@ -503,6 +516,7 @@ impl Stop {
 /// What the encoder left behind.
 struct Encoded {
     frames: Option<u64>,
+    dropped: u64,
     /// What FFmpeg said about the original while reading it.
     source_errors: Vec<String>,
 }
@@ -512,6 +526,8 @@ struct Job<'a> {
     ffmpeg: &'a std::path::Path,
     ffprobe: &'a std::path::Path,
     video: &'a VideoInfo,
+    /// The original before anything read it.
+    before: Option<FileStamp>,
     profile: ConversionProfile,
     /// Empty: a folder next to each original.
     destination_dir: &'a std::path::Path,
@@ -544,7 +560,19 @@ impl Job<'_> {
     fn run(&self) -> Result<ConversionResult, Stop> {
         let source = self.video.path.as_path();
         // Taken before the first read: it has to be the same file at the end.
-        let before = FileStamp::of(source);
+        let before = self.before;
+        if let (Some(scanned), Some(now)) = (self.video.size, before) {
+            // Queued hours ago, or before the application was closed.
+            if scanned != now.size {
+                return Err(Stop::Failed(
+                    tr_str(
+                        "Il file è cambiato dopo l’analisi: analizza di nuovo la libreria",
+                        "The file changed after the scan: scan the library again",
+                    )
+                    .to_string(),
+                ));
+            }
+        }
         let original_size = before.map(|stamp| stamp.size);
         if self.replace_original {
             check_replaceable(source)?;
@@ -706,6 +734,7 @@ impl Job<'_> {
         let error_reader = thread::spawn(move || read_log(stderr));
 
         let mut frames = None;
+        let mut dropped = 0;
         // (percent, projected bytes) when the file is stopped for being too big.
         let mut too_big: Option<(u8, u64)> = None;
         loop {
@@ -718,6 +747,8 @@ impl Job<'_> {
                     let line = line.trim();
                     if let Some(value) = line.strip_prefix("frame=") {
                         frames = value.trim().parse().ok().or(frames);
+                    } else if let Some(value) = line.strip_prefix("drop_frames=") {
+                        dropped = value.trim().parse().unwrap_or(dropped);
                     } else if let Some(value) = line.strip_prefix("out_time_ms=") {
                         let seconds = value.parse::<f64>().unwrap_or(0.0) / 1_000_000.0;
                         too_big = self.report(seconds, started, output, original_size);
@@ -780,6 +811,7 @@ impl Job<'_> {
         }
         Ok(Encoded {
             frames,
+            dropped,
             source_errors: source_errors(&log),
         })
     }
@@ -865,6 +897,7 @@ impl Job<'_> {
                 plan,
                 audio: self.profile.audio_mode,
                 frames: encoded.frames,
+                dropped: encoded.dropped,
             },
             self.ffprobe,
             self.ffmpeg,

@@ -38,6 +38,7 @@ pub struct StreamInfo {
     pub pixel_format: String,
     pub filename: String,
     pub mimetype: String,
+    pub timecode: String,
     /// Hash of the codec's private data; for an attachment, of its content.
     pub extradata_hash: String,
 }
@@ -54,7 +55,7 @@ pub fn read_streams(
         .args(["-v", "error", "-show_data_hash", "md5", "-show_entries"])
         .arg(
             "stream=index,codec_type,codec_name,codec_tag_string,pix_fmt,extradata_hash\
-             :stream_disposition=attached_pic:stream_tags=filename,mimetype",
+             :stream_disposition=attached_pic:stream_tags=filename,mimetype,timecode",
         )
         .args(["-of", "json"])
         .arg(path);
@@ -136,10 +137,62 @@ pub fn parse_streams(json: &str) -> Result<Vec<StreamInfo>, String> {
                 pixel_format: text(stream.get("pix_fmt")),
                 filename: tag_value("filename"),
                 mimetype: tag_value("mimetype"),
+                timecode: tag_value("timecode"),
                 extradata_hash: text(stream.get("extradata_hash")),
             }
         })
         .collect())
+}
+
+/// What a file says about its time line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timeline {
+    /// Where the first stream starts, in seconds.
+    pub start: f64,
+    /// The titles of the chapters, empty for one without.
+    pub chapters: Vec<String>,
+}
+
+pub fn read_timeline(
+    path: &Path,
+    ffprobe: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<Timeline, String> {
+    let mut command = prepare_command(ffprobe);
+    command
+        .args(["-v", "error", "-show_chapters", "-show_entries"])
+        .args(["format=start_time:chapter_tags=title", "-of", "json"])
+        .arg(path);
+    let limit = Duration::from_secs(PROBE_TIMEOUT_SECONDS);
+    let output = run_captured(command, Some(limit), cancel)
+        .ok()
+        .filter(|output| output.success);
+    let value: serde_json::Value = output
+        .and_then(|output| serde_json::from_str(&output.stdout).ok())
+        .ok_or_else(|| {
+            tr_str("Impossibile leggere i capitoli", "Cannot read the chapters").to_string()
+        })?;
+    let title = |chapter: &serde_json::Value| {
+        let title = chapter.pointer("/tags/title").and_then(|v| v.as_str());
+        title.unwrap_or_default().trim().to_string()
+    };
+    Ok(Timeline {
+        start: value
+            .pointer("/format/start_time")
+            .and_then(|value| value.as_str()?.parse().ok())
+            .unwrap_or(0.0),
+        chapters: value["chapters"]
+            .as_array()
+            .map(|chapters| chapters.iter().map(title).collect())
+            .unwrap_or_default(),
+    })
+}
+
+/// A timecode as numbers: it is written as `01:00:00:00` or `01:00:00;0`.
+pub fn timecode_numbers(text: &str) -> Vec<u32> {
+    text.split([':', ';', '.'])
+        .filter_map(|part| part.trim().parse().ok())
+        .collect()
 }
 
 /// Audio that the MP4 muxer takes without experimental options.
@@ -282,6 +335,19 @@ impl StreamPlan {
                 )),
             }
         }
+        // FFmpeg writes one timecode again, that of the main video.
+        let mut timecodes: Vec<Vec<u32>> = streams
+            .iter()
+            .filter(|stream| stream.tag == "tmcd" || Some(stream.index) == main.map(|m| m.index))
+            .map(|stream| timecode_numbers(&stream.timecode))
+            .filter(|numbers| !numbers.is_empty())
+            .collect();
+        timecodes.sort();
+        timecodes.dedup();
+        if timecodes.len() > 1 {
+            plan.lost
+                .push(tr_str("altre tracce di timecode", "further timecode tracks").to_string());
+        }
         if text_converted {
             plan.notes.push(
                 tr_str(
@@ -418,6 +484,7 @@ mod tests {
             pixel_format: String::new(),
             filename: String::new(),
             mimetype: String::new(),
+            timecode: String::new(),
             extradata_hash: String::new(),
         }
     }

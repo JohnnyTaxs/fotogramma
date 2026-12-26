@@ -112,6 +112,9 @@ struct Converted {
     profile: ConversionProfile,
     source: PathBuf,
     log: Vec<String>,
+    /// The frames given to the encoder, and those left out.
+    frames: Option<u64>,
+    dropped: u64,
 }
 
 impl Converted {
@@ -132,7 +135,8 @@ impl Converted {
             source_streams: &self.streams,
             plan: &self.plan,
             audio: self.profile.audio_mode,
-            frames: None,
+            frames: self.frames,
+            dropped: self.dropped,
         };
         validate_conversion_output(
             &info,
@@ -178,7 +182,17 @@ fn convert_with(source: &Path, destination: &Path, profile: ConversionProfile) -
         .expect("ffmpeg");
     let log = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "ffmpeg conversion: {log}");
+    let progress = String::from_utf8_lossy(&output.stdout).into_owned();
+    let last = |key: &str| {
+        let value = progress
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix(key));
+        value.and_then(|value| value.trim().parse().ok())
+    };
     Converted {
+        frames: last("frame="),
+        dropped: last("drop_frames=").unwrap_or(0),
         streams,
         plan,
         profile,
@@ -256,6 +270,24 @@ fn converts_a_short_h264_to_hevc_without_touching_the_original() {
         original_bytes,
         "the original must stay byte-identical in copy mode"
     );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// 24 frames a second and then 120, starting after nine seconds, with audio
+/// that the packaged FFmpeg copies but cannot decode.
+#[test]
+fn every_frame_of_a_variable_rate_video_survives() {
+    let _ = need_tools!();
+    let directory = temp_dir("variable");
+    let source = fixture("variable-rate.mkv");
+    let output = directory.join("out.mkv");
+    let converted = convert(&source, &output);
+    assert_eq!(converted.frames, Some(192));
+    converted.check(&output).expect("validation");
+
+    let mut lossy = converted;
+    lossy.dropped = 1;
+    assert!(lossy.check(&output).is_err(), "a dropped frame is seen");
     let _ = std::fs::remove_dir_all(&directory);
 }
 

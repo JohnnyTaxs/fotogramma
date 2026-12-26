@@ -58,9 +58,9 @@ def workspace_version() -> str:
     version = match.group(1)
     # The app compares its own version with the release tag: a package built
     # under another tag would offer the same update for ever.
-    tag = os.environ.get("FOTOGRAMMA_VERSION", "").strip().removeprefix("v")
-    if tag and tag != version:
-        raise RuntimeError(f"The tag says {tag}, Cargo.toml says {version}")
+    tag = os.environ.get("FOTOGRAMMA_VERSION", "").strip()
+    if tag and tag != f"v{version}":
+        raise RuntimeError(f"The tag is {tag}, Cargo.toml says {version}")
     return version
 
 

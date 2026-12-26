@@ -92,6 +92,9 @@ class ReleaseClient:
             else:
                 payload["generate_release_notes"] = True
             return self.request("POST", path, payload)
+        if not release.get("draft"):
+            # People may be downloading it: its files are never swapped.
+            raise SystemExit(f"{tag} is already published: make a new version")
         if body and release.get("body") != body:
             release = self.request("PATCH", f"{path}/{release['id']}", {"body": body})
         return release

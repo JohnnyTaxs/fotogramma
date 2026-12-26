@@ -1,10 +1,12 @@
 //! Full validation and atomic replacement for verified H.265 outputs.
 
-use crate::conversion::{can_replace, AudioMode};
+use crate::conversion::{can_replace, link_or_move, AudioMode};
 use crate::i18n::tr_str;
 use crate::media_tools::prepare_command;
 use crate::scanner::{probe_video, run_captured, RunError, VideoInfo, BACKUP_SUFFIX};
-use crate::streams::{main_video, read_streams, StreamInfo, StreamKind, StreamPlan};
+use crate::streams::{
+    main_video, read_streams, read_timeline, timecode_numbers, StreamInfo, StreamKind, StreamPlan,
+};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -38,6 +40,8 @@ pub struct Expected<'a> {
     pub audio: AudioMode,
     /// The frames the encoder wrote, when FFmpeg said it.
     pub frames: Option<u64>,
+    /// The frames read from the original and not given to the encoder.
+    pub dropped: u64,
 }
 
 /// The lines of FFmpeg's log that speak of the file being read. FFmpeg ends
@@ -99,10 +103,26 @@ pub fn validate_conversion_output(
         )
         .to_string());
     }
-    check_duration(original.duration, metadata.duration)?;
+    if expected.dropped > 0 {
+        return Err(crate::tr!(
+            "Fotogrammi scartati durante la conversione: {}",
+            "Frames dropped during the conversion: {}",
+            expected.dropped
+        ));
+    }
+    let before = read_timeline(&original.path, ffprobe, cancel)?;
+    check_duration(original.duration, before.start, metadata.duration)?;
 
     let streams = read_streams(output, ffprobe, cancel)?;
     check_streams(expected, &streams)?;
+    check_timecode(expected.source_streams, &streams)?;
+    if before.chapters != read_timeline(output, ffprobe, cancel)?.chapters {
+        return Err(tr_str(
+            "I capitoli non coincidono con l’originale",
+            "The chapters do not match the original",
+        )
+        .to_string());
+    }
 
     let source = expected.plan.copied(expected.audio);
     let copied = stream_hashes(&original.path, &source, ffmpeg, cancel)?;
@@ -126,12 +146,15 @@ pub fn validate_conversion_output(
     }
 }
 
-fn check_duration(original: Option<f64>, output: Option<f64>) -> Result<(), String> {
+/// `start` is where the original begins. The new file begins at zero, and MKV
+/// counts the empty time before the first frame as part of the duration.
+fn check_duration(original: Option<f64>, start: f64, output: Option<f64>) -> Result<(), String> {
     match (original, output) {
         (Some(original), Some(output)) => {
             // 1% of a long film would be more than a minute.
             let tolerance = (original * 0.01).clamp(1.0, 5.0);
-            if (original - output).abs() > tolerance {
+            let far = |length: f64| (length - output).abs() > tolerance;
+            if far(original) && far(original - start.max(0.0)) {
                 return Err(crate::tr!(
                     "Durata non coerente: originale {original:.2}s, output {output:.2}s",
                     "Duration mismatch: original {original:.2}s, output {output:.2}s"
@@ -146,6 +169,25 @@ fn check_duration(original: Option<f64>, output: Option<f64>) -> Result<(), Stri
         .to_string()),
         _ => Ok(()),
     }
+}
+
+/// The timecode of the main video, wherever the new file keeps it.
+fn check_timecode(source: &[StreamInfo], output: &[StreamInfo]) -> Result<(), String> {
+    let wanted = main_video(source)
+        .map(|video| timecode_numbers(&video.timecode))
+        .unwrap_or_default();
+    if wanted.is_empty()
+        || output
+            .iter()
+            .any(|stream| timecode_numbers(&stream.timecode) == wanted)
+    {
+        return Ok(());
+    }
+    Err(tr_str(
+        "Il timecode non coincide con l’originale",
+        "The timecode does not match the original",
+    )
+    .to_string())
 }
 
 fn of_kind(streams: &[StreamInfo], kind: StreamKind) -> Vec<&StreamInfo> {
@@ -281,8 +323,29 @@ fn stream_hashes(
 
 /// Audio the packaged FFmpeg can decode. A copied track of another kind is
 /// covered by its hash alone.
-const DECODABLE_AUDIO: [&str; 12] = [
-    "aac", "ac3", "eac3", "dts", "truehd", "mlp", "opus", "vorbis", "flac", "alac", "mp3", "mp2",
+const DECODABLE_AUDIO: [&str; 22] = [
+    "aac",
+    "ac3",
+    "eac3",
+    "dts",
+    "truehd",
+    "mlp",
+    "opus",
+    "vorbis",
+    "flac",
+    "alac",
+    "mp3",
+    "mp2",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+    "pcm_f32le",
+    "pcm_s16be",
+    "pcm_s24be",
+    "pcm_s32be",
+    "pcm_u8",
+    "pcm_alaw",
+    "pcm_mulaw",
 ];
 
 /// Decode the video and every audio track, and return the number of frames.
@@ -303,12 +366,13 @@ fn decode_everything(
         command.args(["-map", &format!("0:{}", video.index)]);
     }
     for stream in of_kind(streams, StreamKind::Audio) {
-        if DECODABLE_AUDIO.contains(&stream.codec.as_str()) || stream.codec.starts_with("pcm_") {
+        if DECODABLE_AUDIO.contains(&stream.codec.as_str()) {
             command.args(["-map", &format!("0:{}", stream.index)]);
         }
     }
     command
-        .args(["-fps_mode", "passthrough", "-f", "null", "-"])
+        .args(["-fps_mode", "passthrough", "-enc_time_base:v", "demux"])
+        .args(["-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -422,9 +486,10 @@ pub fn check_replaceable(source: &Path) -> Result<(), String> {
 
 /// Keep the original under the backup name. A second link leaves the original
 /// in its place, so that there is no moment without it; where the disk has no
-/// links the file is renamed.
+/// links the file is renamed. A backup that is already there, perhaps of
+/// another copy of the application, is never touched.
 fn set_aside(source: &Path, backup: &Path) -> std::io::Result<()> {
-    fs::hard_link(source, backup).or_else(|_| fs::rename(source, backup))
+    link_or_move(source, backup)
 }
 
 /// Wait until a file, or a folder's list of names, is really on the disk.
@@ -507,8 +572,18 @@ pub fn replace_verified_output(
         );
     }
     copy_attributes(source, output);
+    // Only a backup made here may be put back or deleted.
+    let mut set = false;
     let result = (|| -> Result<(), String> {
         set_aside(source, &backup).map_err(|error| error.to_string())?;
+        set = true;
+        if FileStamp::of(&backup) != before {
+            return Err(tr_str(
+                "il file è cambiato durante la conversione",
+                "the file changed during the conversion",
+            )
+            .to_string());
+        }
         // On failure the backup goes back in place below.
         fs::rename(output, source).map_err(|error| error.to_string())?;
         let _ = sync(parent);
@@ -539,7 +614,7 @@ pub fn replace_verified_output(
             .to_string(),
         ),
         Err(error) => {
-            if backup.exists() {
+            if set && backup.exists() {
                 match restore_backup(&backup, source) {
                     Ok(()) => (
                         false,
@@ -677,13 +752,32 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_made_by_someone_else_is_left_alone() {
+        let directory = scratch("backup-race");
+        let original = directory.join("one.mkv");
+        let backup = directory.join("one.mkv.fotogramma-backup");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&backup, b"of another program").unwrap();
+        // Between the check and the move.
+        let error = set_aside(&original, &backup).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&backup).unwrap(), b"of another program");
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn duration_tolerance_is_one_percent_between_one_and_five_seconds() {
+        let check_duration = |original, output| super::check_duration(original, 0.0, output);
         assert!(check_duration(Some(10.0), Some(10.9)).is_ok());
         assert!(check_duration(Some(10.0), Some(11.1)).is_err());
         assert!(check_duration(Some(300.0), Some(297.5)).is_ok());
         assert!(check_duration(Some(7200.0), Some(7190.0)).is_err());
         assert!(check_duration(Some(10.0), None).is_err());
         assert!(check_duration(None, Some(10.0)).is_ok());
+        // The empty time before the first frame, counted by MKV.
+        assert!(super::check_duration(Some(12.0), 9.0, Some(3.0)).is_ok());
+        assert!(super::check_duration(Some(12.0), 9.0, Some(6.0)).is_err());
     }
 
     #[test]
@@ -707,6 +801,7 @@ mod tests {
                 plan: &StreamPlan::default(),
                 audio: AudioMode::Copy,
                 frames: None,
+                dropped: 0,
             },
             Path::new("/missing/ffprobe"),
             Path::new("/missing/ffmpeg"),

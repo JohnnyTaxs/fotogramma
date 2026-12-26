@@ -131,7 +131,12 @@ class CreateReleaseTests(unittest.TestCase):
                 output = io.StringIO()
                 with redirect_stdout(output):
                     create_release()
+                    # A run that stopped before the end is done again.
+                    ReleaseHandler.release["draft"] = True
                     create_release()
+                    with self.assertRaises(SystemExit) as error:
+                        create_release()
+        self.assertIn("already published", str(error.exception))
         names = sorted(asset["name"] for asset in ReleaseHandler.assets)
         self.assertEqual(names, sorted([*REQUIRED, "SHA256SUMS.txt"]))
         first = ReleaseHandler.drafts[: len(names)]
@@ -185,6 +190,7 @@ class CreateReleaseTests(unittest.TestCase):
                 create_release()
                 self.assertEqual(ReleaseHandler.release["body"], "# Note\n\nFirst body.")
                 notes.write_text("# Note\n\nUpdated body.", encoding="utf-8")
+                ReleaseHandler.release["draft"] = True
                 create_release()
         self.assertEqual(ReleaseHandler.release["body"], "# Note\n\nUpdated body.")
 

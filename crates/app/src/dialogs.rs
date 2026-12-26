@@ -2,8 +2,8 @@
 
 use eframe::egui::{self, RichText};
 use fotogramma_core::conversion::{
-    allocate_partial_path, build_ffmpeg_args, builtin_profiles, can_replace, custom_profile,
-    detect_selection, output_dir_for, profile as builtin_profile, profile_for_video, AudioMode,
+    build_ffmpeg_args, builtin_profiles, can_replace, custom_profile, detect_selection,
+    output_dir_for, partial_name, profile as builtin_profile, profile_for_video, AudioMode,
     ConversionProfile, MediaKind, PRESETS,
 };
 use fotogramma_core::formatting::{codec_label, format_bytes, format_duration, SpaceChange};
@@ -357,7 +357,7 @@ impl ConversionDialog {
             )
         };
         let plan = StreamPlan::new(&streams, container, &profile.pixel_format);
-        let output = allocate_partial_path(&first.path, &folder, container);
+        let output = partial_name(&first.path, &folder, container, "");
         let covers: Vec<PathBuf> = plan
             .covers
             .iter()
