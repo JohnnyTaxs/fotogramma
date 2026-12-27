@@ -10,7 +10,7 @@ name = "fotogramma"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
     "accesskit",
@@ -18,7 +18,7 @@ eframe = { version = "0.37", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-egui_extras = "0.37"
+egui_extras = "0.38"
 sys-locale = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 fotogramma-core = { path = "../core" }
@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.21", default-features = false }
+muda = { version = "0.22", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
@@ -43,4 +43,4 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 winresource = "0.1"
 
 [dev-dependencies]
-egui_kittest = { version = "0.37", features = ["eframe", "wgpu", "snapshot"] }
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu", "snapshot"] }

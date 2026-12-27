@@ -9,7 +9,7 @@ use eframe::egui;
 use muda::accelerator::Accelerator;
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Actions chosen in the menu bar, waiting for the next frame.
 static PENDING: Mutex<Vec<MenuAction>> = Mutex::new(Vec::new());
@@ -25,7 +25,7 @@ impl NativeMenu {
     /// and again after the language changed.
     pub fn install(ctx: &egui::Context) -> Self {
         let handler_ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             if let Some(action) = MenuAction::from_id(&event.id.0) {
                 PENDING
                     .lock()
@@ -33,7 +33,7 @@ impl NativeMenu {
                     .push(action);
                 handler_ctx.request_repaint();
             }
-        }));
+        })));
 
         let menu = Menu::new();
         let mut items: HashMap<MenuAction, MenuItem> = HashMap::new();

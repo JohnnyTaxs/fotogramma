@@ -16,6 +16,9 @@ updates:
     schedule:
       interval: monthly
     groups:
+      # These build only together: one request for all of them.
+      interface:
+        patterns: ["eframe", "egui*"]
       crates:
         patterns: ["*"]
         update-types: [minor, patch]

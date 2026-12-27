@@ -188,6 +188,8 @@ pub fn show(ctx: &egui::Context, results: &[&ConversionResult], sort: &mut Resul
                     .id_salt("conversion-results-table")
                     .striped(true)
                     .resizable(false)
+                    // The text lines up with what is around the table.
+                    .edge_margin(false)
                     .max_scroll_height(height)
                     .min_scrolled_height(height.min(28.0 * rows.len() as f32))
                     .cell_layout(egui::Layout::left_to_right(Align::Center))

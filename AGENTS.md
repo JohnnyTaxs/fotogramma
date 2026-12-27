@@ -91,7 +91,7 @@ Data flow: directory → `discover_videos_filtered` → `probe_videos` → `mpsc
 
 ## Table contract
 
-The table uses `egui_extras::TableBuilder` with virtualized rows, native sorting, and exact column widths. Adding a column means updating the header list, cell rendering, sort values, tests, and layout math. Category filters and search must remain case-insensitive across name, path, and codec.
+The table uses `egui_extras::TableBuilder` with virtualized rows, native sorting, and exact column widths. The space between cells is `visuals.table.cell_margin` in `theme.rs` (since egui 0.38 `item_spacing` does not reach a table). Adding a column means updating the header list, cell rendering, sort values, tests, and layout math. Category filters and search must remain case-insensitive across name, path, and codec.
 
 ## Snapshots and accessibility
 

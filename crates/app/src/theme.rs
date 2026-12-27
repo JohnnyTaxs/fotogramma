@@ -104,6 +104,8 @@ fn visuals() -> Visuals {
     visuals.selection.stroke = Stroke::new(1.0, TEXT);
     visuals.window_corner_radius = CornerRadius::same(14);
     visuals.menu_corner_radius = CornerRadius::same(10);
+    // 6 x 2 pixels between two cells; the column widths do not include them.
+    visuals.table.cell_margin = eframe::egui::Margin::symmetric(3, 1);
 
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_fill = SURFACE;
