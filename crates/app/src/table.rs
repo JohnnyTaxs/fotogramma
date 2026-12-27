@@ -161,6 +161,8 @@ pub fn show(
         TableBuilder::new(ui)
             .striped(true)
             .resizable(false)
+            // The text lines up with what is around the table.
+            .edge_margin(false)
             .sense(Sense::click())
             .cell_layout(egui::Layout::left_to_right(Align::Center))
             .column(Column::remainder().at_least(240.0).clip(true))

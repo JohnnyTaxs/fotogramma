@@ -6,7 +6,6 @@ use eframe::egui::{
 };
 use fotogramma_core::export::{self, Format};
 use fotogramma_core::formatting::{format_bytes, format_int};
-use fotogramma_core::media_tools::{ffprobe_path, ffprobe_version};
 use fotogramma_core::scanner::{
     classify_codec, reclassify, summarize, DiscoveryWarning, Summary, VideoInfo,
 };
@@ -26,7 +25,7 @@ use crate::platform::{self, PowerAction};
 use crate::settings::{Settings, KNOWN_CODECS};
 use crate::table::{self, FilterCategory, SortState, TableAction};
 use crate::theme;
-use crate::worker::{self, CheckMessage, ScanMessage};
+use crate::worker::{self, CheckMessage, EngineStatus, ScanMessage};
 use fotogramma_core::i18n::{set_lang, tr_str, Lang};
 use fotogramma_core::queue::{PendingQueue, QueueLock};
 use fotogramma_core::update::{self, InstallTarget};
@@ -85,8 +84,9 @@ pub struct FotogrammaApp {
     converted: HashMap<PathBuf, PathBuf>,
     selection_anchor: Option<usize>,
     status: Option<(String, Instant)>,
-    engine_status: String,
-    engine_ok: bool,
+    engine: EngineStatus,
+    /// The answer about ffprobe, asked on a thread of its own.
+    engine_check: Option<Receiver<EngineStatus>>,
     folder_error: Option<String>,
     conversion_dialog: Option<ConversionDialog>,
     session: Option<ConversionSession>,
@@ -154,7 +154,6 @@ impl FotogrammaApp {
                     height.max(680.0),
                 )));
         }
-        let (engine_status, engine_ok) = engine_status();
         let directory = settings.directory.clone();
         let queue_lock = crate::settings::queue_file().and_then(|file| QueueLock::acquire(&file));
         let mut app = Self {
@@ -177,8 +176,8 @@ impl FotogrammaApp {
             converted: HashMap::new(),
             selection_anchor: None,
             status: None,
-            engine_status,
-            engine_ok,
+            engine: EngineStatus::Checking,
+            engine_check: Some(worker::spawn_engine_check(cc.egui_ctx.clone())),
             folder_error: None,
             conversion_dialog: None,
             session: None,
@@ -269,6 +268,21 @@ impl FotogrammaApp {
             env!("CARGO_PKG_VERSION"),
             ctx.clone(),
         ));
+    }
+
+    /// In a picture the version must not depend on this computer, nor on when
+    /// the thread answers.
+    #[cfg(test)]
+    fn fix_engine(&mut self) {
+        self.engine = EngineStatus::Ready("9.0".to_string());
+        self.engine_check = None;
+    }
+
+    fn poll_engine(&mut self) {
+        if let Some(status) = self.engine_check.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.engine = status;
+            self.engine_check = None;
+        }
     }
 
     fn poll_update(&mut self) {
@@ -981,8 +995,6 @@ impl FotogrammaApp {
         let language = Lang::resolve(&self.settings.language, system_locale().as_deref());
         set_lang(language);
         if language != before {
-            // The engine label is built once: rebuild it in the new language.
-            (self.engine_status, self.engine_ok) = engine_status();
             #[cfg(target_os = "macos")]
             if self.native_menu.is_some() {
                 self.native_menu = Some(crate::native_menu::NativeMenu::install(&self.egui_ctx));
@@ -1134,13 +1146,13 @@ impl FotogrammaApp {
                     open_settings = true;
                 }
                 ui.add_space(8.0);
-                let color = if self.engine_ok {
-                    theme::MINT
-                } else {
-                    theme::ERROR
+                let color = match self.engine {
+                    EngineStatus::Checking => theme::MUTED,
+                    EngineStatus::Ready(_) => theme::MINT,
+                    EngineStatus::Unavailable | EngineStatus::Missing => theme::ERROR,
                 };
                 ui.label(
-                    RichText::new(&self.engine_status)
+                    RichText::new(self.engine.label())
                         .font(theme::mono(10.0))
                         .color(color),
                 );
@@ -1815,6 +1827,7 @@ impl eframe::App for FotogrammaApp {
             .input(|input| input.viewport().inner_rect.map(|rect| rect.size()))
             .unwrap_or(self.last_size);
         self.poll_scan(&ctx);
+        self.poll_engine();
         self.poll_update();
         let mut menu_actions: Vec<MenuAction> = Vec::new();
         #[cfg(target_os = "macos")]
@@ -1980,32 +1993,6 @@ fn updates_allowed(args: &Args) -> bool {
 /// Set by an administrator, for example: not even a check asked by hand.
 fn update_check_forbidden() -> bool {
     std::env::var_os("FOTOGRAMMA_NO_UPDATE_CHECK").is_some()
-}
-
-fn engine_status() -> (String, bool) {
-    match ffprobe_path() {
-        Ok(path) => match ffprobe_version(&path) {
-            Some(version) => {
-                let parts: Vec<&str> = version.split_whitespace().collect();
-                if parts.len() > 2 {
-                    (format!("ffprobe {}", parts[2]), true)
-                } else {
-                    (
-                        tr_str("ffprobe non disponibile", "ffprobe unavailable").to_string(),
-                        false,
-                    )
-                }
-            }
-            None => (
-                tr_str("ffprobe non disponibile", "ffprobe unavailable").to_string(),
-                false,
-            ),
-        },
-        Err(_) => (
-            tr_str("ffprobe mancante", "ffprobe missing").to_string(),
-            false,
-        ),
-    }
 }
 
 /// The line under "Library folder": which extensions the scan reads, and
@@ -2239,6 +2226,7 @@ mod snapshot_tests {
 
     pub(super) fn demo_app(cc: &mut eframe::CreationContext<'_>) -> FotogrammaApp {
         let mut app = FotogrammaApp::new(cc);
+        app.fix_engine();
         app.directory = "/Filmati".to_string();
         app.settings.directory = "/Filmati".to_string();
         app.videos = vec![
@@ -2298,6 +2286,30 @@ mod snapshot_tests {
             .build_eframe(demo_app);
         harness.run();
         harness.snapshot("main-window");
+    }
+
+    #[test]
+    fn the_engine_label_waits_for_the_answer_and_follows_the_language() {
+        let _lang = lang_guard();
+        use egui_kittest::kittest::Queryable;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 820.0))
+            .build_eframe(|cc| {
+                let mut app = demo_app(cc);
+                app.engine = EngineStatus::Checking;
+                app.engine_check = Some(receiver);
+                app
+            });
+        harness.run();
+        harness.get_by_label("ffprobe …");
+        sender.send(EngineStatus::Missing).unwrap();
+        harness.run();
+        harness.get_by_label("ffprobe mancante");
+        set_lang(Lang::En);
+        harness.run();
+        harness.get_by_label("ffprobe missing");
     }
 
     #[test]
@@ -3481,6 +3493,7 @@ mod small_snapshot_tests {
             }
         }
         let mut app = FotogrammaApp::new(cc);
+        app.fix_engine();
         app.directory = "/Media/Movies".to_string();
         app.settings.directory = "/Media/Movies".to_string();
         app.videos = vec![

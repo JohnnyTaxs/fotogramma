@@ -9,7 +9,7 @@ use fotogramma_core::conversion::{
 };
 use fotogramma_core::formatting::SpaceChange;
 use fotogramma_core::i18n::tr_str;
-use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, prepare_command};
+use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, ffprobe_version, prepare_command};
 use fotogramma_core::queue::PendingQueue;
 use fotogramma_core::scanner::{
     common_folder, discover_videos_filtered, probe_video, probe_videos_cached, run_captured,
@@ -941,6 +941,50 @@ impl Job<'_> {
             ))
         })
     }
+}
+
+/// What the top bar says about the bundled ffprobe.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineStatus {
+    Checking,
+    Ready(String),
+    Unavailable,
+    Missing,
+}
+
+impl EngineStatus {
+    fn read() -> Self {
+        let Ok(path) = ffprobe_path() else {
+            return Self::Missing;
+        };
+        // "ffprobe version 8.0 Copyright ..."
+        ffprobe_version(&path)
+            .and_then(|line| line.split_whitespace().nth(2).map(str::to_string))
+            .map_or(Self::Unavailable, Self::Ready)
+    }
+
+    /// Built at every frame, so it follows a change of language.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Checking => "ffprobe …".to_string(),
+            Self::Ready(version) => format!("ffprobe {version}"),
+            Self::Unavailable => {
+                tr_str("ffprobe non disponibile", "ffprobe unavailable").to_string()
+            }
+            Self::Missing => tr_str("ffprobe mancante", "ffprobe missing").to_string(),
+        }
+    }
+}
+
+/// Ask ffprobe its version, off the GUI thread: a stuck disk must not hold
+/// the window while it opens.
+pub fn spawn_engine_check(ctx: egui::Context) -> Receiver<EngineStatus> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(EngineStatus::read());
+        ctx.request_repaint();
+    });
+    receiver
 }
 
 pub enum CheckMessage {
