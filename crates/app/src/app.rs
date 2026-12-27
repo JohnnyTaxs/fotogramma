@@ -12,7 +12,7 @@ use fotogramma_core::scanner::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -279,10 +279,16 @@ impl FotogrammaApp {
     }
 
     fn poll_engine(&mut self) {
-        if let Some(status) = self.engine_check.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.engine = status;
-            self.engine_check = None;
-        }
+        let Some(receiver) = &self.engine_check else {
+            return;
+        };
+        self.engine = match receiver.try_recv() {
+            Ok(status) => status,
+            Err(TryRecvError::Empty) => return,
+            // The thread ended without an answer.
+            Err(TryRecvError::Disconnected) => EngineStatus::Unavailable,
+        };
+        self.engine_check = None;
     }
 
     fn poll_update(&mut self) {
@@ -2310,6 +2316,23 @@ mod snapshot_tests {
         set_lang(Lang::En);
         harness.run();
         harness.get_by_label("ffprobe missing");
+    }
+
+    #[test]
+    fn an_engine_check_without_an_answer_does_not_wait_for_ever() {
+        let _lang = lang_guard();
+        use egui_kittest::kittest::Queryable;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 820.0))
+            .build_eframe(|cc| {
+                let mut app = demo_app(cc);
+                app.engine = EngineStatus::Checking;
+                app.engine_check = Some(std::sync::mpsc::channel().1);
+                app
+            });
+        harness.run();
+        harness.get_by_label("ffprobe non disponibile");
     }
 
     #[test]

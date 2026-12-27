@@ -1216,6 +1216,20 @@ mod tests {
             .join(name)
     }
 
+    #[test]
+    fn the_engine_check_reads_the_version_of_ffprobe() {
+        if tools().is_none() {
+            return;
+        }
+        let status = spawn_engine_check(egui::Context::default())
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        let EngineStatus::Ready(version) = status else {
+            panic!("{status:?}");
+        };
+        assert!(!version.is_empty());
+    }
+
     /// The case that lost subtitles for good: a track compressed by mkvmerge
     /// in an original that gets replaced.
     #[test]
