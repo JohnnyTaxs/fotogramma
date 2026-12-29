@@ -5,7 +5,7 @@ use crate::i18n::tr_str;
 use crate::identity::{
     is_gone, link_or_move, name_too_long, name_too_long_error, unclear, Disk, DISK,
 };
-pub use crate::identity::{FileStamp, Fingerprint, MoveError};
+pub use crate::identity::{FileStamp, Fingerprint, MoveError, Originals};
 use crate::media_tools::prepare_command;
 use crate::scanner::{probe_video, run_captured, RunError, VideoInfo, BACKUP_SUFFIX};
 use crate::streams::{
@@ -656,6 +656,10 @@ fn replace_on(
                 .to_string()
             }));
         }
+        // A program that had the original open can have written to it since.
+        if !same(&backup) {
+            return Err(changed_meanwhile().to_string());
+        }
         match fs::remove_file(&backup) {
             Err(error) if !is_gone(&backup) => Err(error.to_string()),
             _ => Ok(()),
@@ -962,6 +966,14 @@ mod tests {
         directory: &Path,
         rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<String, MoveError> {
+        replace_with(directory, rename, Path::new("/missing/ffprobe"))
+    }
+
+    fn replace_with(
+        directory: &Path,
+        rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+        ffprobe: &Path,
+    ) -> Result<String, MoveError> {
         let original = directory.join("one.mkv");
         let output = directory.join("out.mkv");
         fs::write(&original, b"original").unwrap();
@@ -972,8 +984,37 @@ mod tests {
         };
         let before = FileStamp::of(&original);
         let content = Fingerprint::of(&original).ok();
-        let missing = Path::new("/missing/ffprobe");
-        replace_on(&disk, &original, &output, before, content.as_ref(), missing)
+        replace_on(&disk, &original, &output, before, content.as_ref(), ffprobe)
+    }
+
+    /// Another program had the original open, and saves it during the last
+    /// check: that work is only in the backup.
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_written_to_during_the_final_check_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch("late-write");
+        let backup = directory.join("one.mkv.fotogramma-backup");
+        let ffprobe = directory.join("ffprobe");
+        let answer = r#"{"streams":[{"codec_type":"video","codec_name":"hevc"}],"format":{}}"#;
+        for late in ["", " edited"] {
+            let script = format!(
+                "#!/bin/sh\nprintf '{late}' >>'{}'\necho '{answer}'\n",
+                backup.display()
+            );
+            fs::write(&ffprobe, script).unwrap();
+            fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+            let result = replace_with(&directory, &|from, to| fs::rename(from, to), &ffprobe);
+            if late.is_empty() {
+                assert!(result.is_ok(), "{result:?}");
+                assert!(!backup.exists());
+            } else {
+                assert!(matches!(result, Err(MoveError::Unclear(_))), "{result:?}");
+                assert_eq!(fs::read(&backup).unwrap(), b"original edited");
+            }
+            assert_eq!(fs::read(directory.join("one.mkv")).unwrap(), b"converted");
+        }
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

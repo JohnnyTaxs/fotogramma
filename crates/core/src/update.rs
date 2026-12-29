@@ -735,6 +735,10 @@ swap() {
     # An earlier swap that failed half way: that copy is the only one.
     if [ ! -e "$1" ]; then mv "$old" "$1" || return; else discard "$old" || return; fi
   fi
+  # The folder may have changed while the application was closing.
+  if [ -L "$3" ] || [ ! -f "$3/.fotogramma-staging" ]; then return; fi
+  if [ -L "$2" ] || [ ! -f "$2/Contents/MacOS/fotogramma" ]; then return; fi
+  codesign --verify --deep --strict "$2" 2>/dev/null || return
   mv "$1" "$old" || return
   if mv "$2" "$1"; then discard "$old"; else mv "$old" "$1"; fi
 }
@@ -749,7 +753,7 @@ clear_staging() {
   rm -f "$1/.fotogramma-staging" "$1/swap.sh" "$1/.DS_Store"
   rmdir "$1"
 }
-swap "$2" "$3"
+swap "$2" "$3" "$4"
 clear_staging "$4"
 if [ "$5" = "1" ]; then
   open "$2"
@@ -1658,8 +1662,35 @@ mod tests {
         let directory = scratch("swap-fail");
         let (target, staging, staged) = make_staging(&directory);
         make_copy(&target.path, "old");
-        // The new copy does not exist, so the second move fails and the first
-        // one must be undone.
+        // The new copy cannot leave its folder, so the second move fails and
+        // the first one must be undone.
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |mode| fs::set_permissions(&staging, fs::Permissions::from_mode(mode));
+        fs::write(staging.join("swap.sh"), SWAP_SCRIPT).unwrap();
+        allow(0o555).unwrap();
+        run_script(&target, &staged);
+        allow(0o755).unwrap();
+        assert_eq!(version_of(&target.path), "old");
+        assert!(!old_copy(&target.path).exists());
+        // Something else has taken the place of the new copy, or its folder
+        // is not the one of the update: nothing moves.
+        for unmarked in [false, true] {
+            let _ = fs::remove_dir_all(&staging);
+            make_staging(&directory);
+            let film = if unmarked {
+                fs::remove_file(staging.join(STAGING_MARK)).unwrap();
+                staged.join("Contents/MacOS/fotogramma")
+            } else {
+                fs::remove_dir_all(&staged).unwrap();
+                put_film(&staged, "film.mkv")
+            };
+            run_script(&target, &staged);
+            assert_eq!(version_of(&target.path), "old");
+            assert!(film.exists() && !old_copy(&target.path).exists());
+        }
+        // Without a new copy the folder goes.
+        let _ = fs::remove_dir_all(&staging);
+        make_staging(&directory);
         fs::remove_dir_all(&staged).unwrap();
         run_script(&target, &staged);
         assert_eq!(version_of(&target.path), "old");

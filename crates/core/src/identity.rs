@@ -3,9 +3,12 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 /// Size and date of a file, to notice that it changed meanwhile.
@@ -58,6 +61,94 @@ impl Fingerprint {
     pub fn is_at(&self, path: &Path) -> bool {
         // A link to the file is not the file.
         !path.is_symlink() && Self::of(path).is_ok_and(|found| found == *self)
+    }
+}
+
+/// What the originals of a batch hold. Each is read once, as early as it can
+/// be: while the batch waits for its turn, and while its first files are
+/// converted. Thousands of them on a network share take minutes.
+#[derive(Clone, Debug, Default)]
+pub struct Originals(Arc<OriginalsRead>);
+
+#[derive(Debug, Default)]
+struct OriginalsRead {
+    /// `None` for one that could not be read, or that a saved queue lacks: it
+    /// is never replaced.
+    found: Mutex<HashMap<PathBuf, Option<Fingerprint>>>,
+    started: AtomicBool,
+    finished: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl Originals {
+    /// Those of a resumed queue: only what was saved when it started counts.
+    pub fn resumed<'a>(
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+        saved: &HashMap<PathBuf, Fingerprint>,
+    ) -> Self {
+        let originals = Self::default();
+        originals.found().extend(
+            paths
+                .into_iter()
+                .map(|path| (path.clone(), saved.get(path).cloned())),
+        );
+        originals
+    }
+
+    fn found(&self) -> MutexGuard<'_, HashMap<PathBuf, Option<Fingerprint>>> {
+        self.0.found.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read them on a thread of its own, once, until [`Self::stop`] or until
+    /// nobody has the batch any more.
+    pub fn read_ahead(&self, paths: Vec<PathBuf>) {
+        if self.0.started.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let batch = Arc::downgrade(&self.0);
+        std::thread::spawn(move || {
+            for path in paths {
+                match batch.upgrade().map(Self) {
+                    Some(batch) if !batch.0.stopped.load(Ordering::Relaxed) => batch.of(&path),
+                    _ => return,
+                };
+            }
+            if let Some(batch) = batch.upgrade() {
+                batch.finished.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::read_ahead`] has come to the end.
+    pub fn all_read(&self) -> bool {
+        self.0.finished.load(Ordering::Acquire)
+    }
+
+    /// What `path` held when it was first asked for.
+    pub fn of(&self, path: &Path) -> Option<Fingerprint> {
+        if let Some(found) = self.found().get(path) {
+            return found.clone();
+        }
+        // Not under the lock: a share can take its time. Of two readers the
+        // first to finish counts.
+        let read = Fingerprint::of(path).ok();
+        self.found()
+            .entry(path.to_path_buf())
+            .or_insert(read)
+            .clone()
+    }
+
+    /// Those known so far.
+    pub fn known(&self) -> HashMap<PathBuf, Fingerprint> {
+        let found = self.found();
+        let known = found
+            .iter()
+            .filter_map(|(path, content)| Some((path.clone(), content.clone()?)));
+        known.collect()
     }
 }
 
@@ -183,7 +274,6 @@ pub(crate) fn link_or_move(disk: &Disk, from: &Path, to: &Path) -> Result<(), Mo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn scratch(name: &str) -> (PathBuf, PathBuf, PathBuf) {
         let directory = std::env::temp_dir().join(format!("foto-{name}-{}", std::process::id()));
@@ -206,6 +296,30 @@ mod tests {
 
     fn lost() -> io::Result<()> {
         Err(io::ErrorKind::TimedOut.into())
+    }
+
+    #[test]
+    fn an_original_is_what_it_was_when_it_was_first_read() {
+        let (directory, file, missing) = scratch("originals");
+        let first = Fingerprint::of(&file).unwrap();
+        let originals = Originals::default();
+        originals.read_ahead(vec![file.clone(), missing.clone()]);
+        while !originals.all_read() {
+            std::thread::yield_now();
+        }
+        // Whatever takes their places later does not count.
+        for path in [&file, &missing] {
+            fs::write(path, b"other").unwrap();
+        }
+        assert_eq!(originals.of(&file), Some(first.clone()));
+        assert_eq!(originals.of(&missing), None);
+        let known = originals.known();
+        assert_eq!(known, HashMap::from([(file.clone(), first.clone())]));
+        // A saved queue that lacks one does not read it now.
+        let resumed = Originals::resumed([&file, &missing], &known);
+        assert_eq!(resumed.of(&file), Some(first));
+        assert_eq!(resumed.of(&missing), None);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

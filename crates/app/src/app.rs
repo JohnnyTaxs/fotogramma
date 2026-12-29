@@ -29,6 +29,7 @@ use crate::worker::{self, CheckMessage, EngineCheck, EngineStatus, ScanMessage};
 use fotogramma_core::i18n::{set_lang, tr_str, Lang};
 use fotogramma_core::queue::{PendingQueue, QueueLock};
 use fotogramma_core::update::{self, InstallTarget};
+use fotogramma_core::verification::Originals;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Page {
@@ -803,7 +804,7 @@ impl FotogrammaApp {
                             ),
                             Duration::from_secs(6),
                         );
-                        self.waiting.push(*plan);
+                        self.wait_in_queue(*plan);
                     } else {
                         self.session_minimized = false;
                         self.start_conversion(*plan, ctx);
@@ -836,6 +837,8 @@ impl FotogrammaApp {
             match dialogs::show_resume(ctx, count) {
                 Some(dialogs::ResumeChoice::Resume) => {
                     if let Some(queue) = self.resume_offer.take() {
+                        let paths = queue.videos.iter().map(|video| &video.path);
+                        let originals = Originals::resumed(paths, &queue.fingerprints);
                         let plan = ConversionPlan {
                             videos: queue.videos,
                             profile: queue.profile,
@@ -846,7 +849,7 @@ impl FotogrammaApp {
                                 min_saving_percent: queue.min_saving_percent,
                                 stop_if_larger: queue.stop_if_larger,
                                 prevent_sleep: self.settings.prevent_sleep,
-                                fingerprints: Some(queue.fingerprints),
+                                originals,
                                 ..Default::default()
                             },
                             after: PowerAction::Nothing,
@@ -1045,6 +1048,16 @@ impl FotogrammaApp {
         );
         self.session = Some(ConversionSession::new(plan, receiver, cancel));
         ctx.request_repaint();
+    }
+
+    /// Put a batch behind the running one. Its turn can be hours away: what it
+    /// may replace is the files chosen now.
+    fn wait_in_queue(&mut self, plan: ConversionPlan) {
+        if plan.replace_original {
+            let paths = plan.videos.iter().map(|video| video.path.clone());
+            plan.options.originals.read_ahead(paths.collect());
+        }
+        self.waiting.push(plan);
     }
 
     /// The batch that ran has finished: start the next waiting one. A stop
@@ -3290,6 +3303,39 @@ mod small_snapshot_tests {
         }
         harness.run();
         harness.snapshot("conversion-background");
+    }
+
+    #[test]
+    fn a_waiting_batch_replaces_only_the_files_chosen_when_it_was_added() {
+        let _lang = lang_guard();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1050.0, 680.0))
+            .build_eframe(demo_app);
+        harness.run();
+        let app = harness.state_mut();
+        let file = std::env::temp_dir().join(format!("foto-waiting-{}", std::process::id()));
+        std::fs::write(&file, b"chosen").unwrap();
+        let chosen = fotogramma_core::verification::Fingerprint::of(&file).ok();
+        let mut video = app.videos[0].clone();
+        video.path = file.clone();
+        app.wait_in_queue(ConversionPlan {
+            videos: vec![video],
+            profile: fotogramma_core::conversion::profile("balanced").unwrap(),
+            destination_dir: PathBuf::new(),
+            container: "mkv".to_string(),
+            replace_original: true,
+            options: crate::worker::ConversionOptions::default(),
+            after: PowerAction::Nothing,
+        });
+        let originals = &app.waiting[0].options.originals;
+        let started = std::time::Instant::now();
+        while !originals.all_read() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(&file, b"others").unwrap();
+        assert_eq!(originals.of(&file), chosen);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

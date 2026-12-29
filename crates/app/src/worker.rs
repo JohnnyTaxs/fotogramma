@@ -4,8 +4,8 @@
 use eframe::egui;
 use fotogramma_core::cache::ScanCache;
 use fotogramma_core::conversion::{
-    allocate_output_path, allocate_partial_path, build_ffmpeg_args, finish_output, output_dir_for,
-    profile_for_video, ConversionProfile, EarlierResults,
+    allocate_output_path, allocate_partial_path, build_ffmpeg_args, earlier_results, finish_output,
+    output_dir_for, profile_for_video, ConversionProfile,
 };
 use fotogramma_core::formatting::SpaceChange;
 use fotogramma_core::i18n::tr_str;
@@ -19,9 +19,9 @@ use fotogramma_core::streams::{container_for, cover_args, read_streams, StreamIn
 use fotogramma_core::update::{self, InstallTarget, Release};
 use fotogramma_core::verification::{
     check_replaceable, copy_date, is_source_error, read_log, replace_verified_output,
-    validate_conversion_output, Expected, FileStamp, Fingerprint, Log, MoveError,
+    validate_conversion_output, Expected, FileStamp, Fingerprint, Log, MoveError, Originals,
 };
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -204,17 +204,14 @@ fn probe_and_send(
         // A cache that cannot be written only costs speed next time.
         let _ = cache.save(file);
     }
-    let mut earlier = EarlierResults::default();
-    let already_converted = outcome
-        .videos
-        .iter()
-        .filter(|video| video.category == fotogramma_core::scanner::Category::Convert)
-        .filter_map(|video| {
-            let folder = output_dir_for(&video.path, std::path::Path::new(&options.output_dir));
-            let found = earlier.find(&video.path, &folder);
-            found.map(|output| (video.path.clone(), output))
-        })
-        .collect();
+    let already_converted = earlier_results(
+        outcome
+            .videos
+            .iter()
+            .filter(|video| video.category == fotogramma_core::scanner::Category::Convert)
+            .map(|video| video.path.as_path()),
+        std::path::Path::new(&options.output_dir),
+    );
 
     let _ = sender.send(ScanMessage::Completed {
         videos: outcome.videos,
@@ -240,9 +237,8 @@ pub struct ConversionOptions {
     pub queue_file: Option<PathBuf>,
     /// While set, no new file starts (the one in progress finishes).
     pub pause: Arc<AtomicBool>,
-    /// For a resumed queue, what its originals held when it first started: a
-    /// file that is not here cannot be replaced. `None` for a new one.
-    pub fingerprints: Option<HashMap<PathBuf, Fingerprint>>,
+    /// What the originals to replace held when they were put in the queue.
+    pub originals: Originals,
 }
 
 #[derive(Clone, Debug)]
@@ -373,15 +369,10 @@ fn run_conversion(
     let _awake = crate::platform::SleepGuard::acquire(options.prevent_sleep);
     // Size and date do not tell every file from another one put in its place
     // while the queue goes on. A copy leaves the original alone: no need.
-    let fingerprints = match (&options.fingerprints, replace_original) {
-        (Some(saved), _) => saved.clone(),
-        (None, true) => videos
-            .iter()
-            .take_while(|_| !cancel.load(Ordering::Relaxed))
-            .filter_map(|video| Some((video.path.clone(), Fingerprint::of(&video.path).ok()?)))
-            .collect(),
-        (None, false) => HashMap::new(),
-    };
+    let originals = &options.originals;
+    if replace_original {
+        originals.read_ahead(videos.iter().map(|video| video.path.clone()).collect());
+    }
     let queue_file = options.queue_file.clone();
     let save_queue = |remaining: &[VideoInfo]| {
         if let Some(file) = &queue_file {
@@ -397,9 +388,18 @@ fn run_conversion(
                     options.min_saving_percent,
                     options.stop_if_larger,
                 )
-                .with_fingerprints(&fingerprints);
+                .with_fingerprints(&originals.known());
                 let _ = queue.save(file);
             }
+        }
+    };
+    // The first files go on while the others are read: once they all are, the
+    // saved queue gets them, or it could not be resumed whole.
+    let complete = Cell::new(!replace_original);
+    let complete_queue = |from: usize| {
+        if !complete.get() && originals.all_read() {
+            complete.set(true);
+            save_queue(&videos[from..]);
         }
     };
     if !replace_original && !destination_dir.as_os_str().is_empty() {
@@ -413,6 +413,7 @@ fn run_conversion(
     for (index, video) in videos.iter().enumerate() {
         // Paused: the file in progress was allowed to finish, the next waits.
         while options.pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            complete_queue(index);
             thread::sleep(Duration::from_millis(200));
         }
         if cancel.load(Ordering::Relaxed) {
@@ -420,6 +421,9 @@ fn run_conversion(
         }
         // What the scan said may be old by now, above all in a resumed queue.
         let before = FileStamp::of(&video.path);
+        let content = replace_original
+            .then(|| originals.of(&video.path))
+            .flatten();
         let folder = video.path.parent().unwrap_or(&video.path);
         let now = probe_video(&video.path, folder, &ffprobe, Some(&cancel)).ok();
         let video = &match &now {
@@ -437,7 +441,8 @@ fn run_conversion(
             ffprobe: &ffprobe,
             video,
             before,
-            content: fingerprints.get(&video.path),
+            content: content.as_ref(),
+            meanwhile: &|| complete_queue(index),
             profile: profile_for_video(&profile, video.hdr),
             destination_dir: &destination_dir,
             container: &container,
@@ -464,6 +469,7 @@ fn run_conversion(
         results.push(result);
         save_queue(&videos[index + 1..]);
     }
+    originals.stop();
     // Finished or stopped on purpose: there is nothing to resume.
     save_queue(&[]);
 
@@ -562,6 +568,8 @@ struct Job<'a> {
     before: Option<FileStamp>,
     /// What it held when the queue started; only for a replacement.
     content: Option<&'a Fingerprint>,
+    /// Called now and then during the encoding.
+    meanwhile: &'a dyn Fn(),
     profile: ConversionProfile,
     /// Empty: a folder next to each original.
     destination_dir: &'a std::path::Path,
@@ -784,6 +792,7 @@ impl Job<'_> {
                 let _ = child.kill();
                 break;
             }
+            (self.meanwhile)();
             match line_receiver.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => {
                     let line = line.trim();
@@ -1340,11 +1349,11 @@ mod tests {
 
     /// The queue waits, and another film with the same name, size and date
     /// takes the place of the original.
-    fn swapped_while_waiting(replace: bool, resumed: Option<HashMap<PathBuf, Fingerprint>>) {
+    fn swapped_while_waiting(replace: bool, is_resumed: bool) {
         let Some((ffmpeg, ffprobe)) = tools() else {
             return;
         };
-        let directory = scratch(&format!("swapped-{replace}-{}", resumed.is_some()));
+        let directory = scratch(&format!("swapped-{replace}-{is_resumed}"));
         let source = clip(&ffmpeg, &directory, "a.mp4");
         // An MP4 can end with a part that nobody reads.
         let mut film = std::fs::read(&source).unwrap();
@@ -1354,7 +1363,11 @@ mod tests {
         let video = probe_video(&source, &directory, &ffprobe, None).unwrap();
         let queue_file = directory.join("queue.json");
         let pause = Arc::new(AtomicBool::new(true));
-        let is_resumed = resumed.is_some();
+        // A queue of an older version has nothing about its originals.
+        let originals = match is_resumed {
+            true => Originals::resumed([&source], &Default::default()),
+            false => Originals::default(),
+        };
         let receiver = spawn_conversion(
             vec![video],
             fotogramma_core::conversion::profile("fast").unwrap(),
@@ -1364,14 +1377,17 @@ mod tests {
             ConversionOptions {
                 queue_file: Some(queue_file.clone()),
                 pause: pause.clone(),
-                fingerprints: resumed,
+                originals,
                 ..ConversionOptions::default()
             },
             Arc::new(AtomicBool::new(false)),
             egui::Context::default(),
         );
         let started = std::time::Instant::now();
-        while !queue_file.exists() {
+        // The queue is saved again once the original has been read.
+        while !PendingQueue::load(&queue_file)
+            .is_some_and(|queue| is_resumed || queue.fingerprints.len() == usize::from(replace))
+        {
             assert!(started.elapsed() < Duration::from_secs(20));
             thread::sleep(Duration::from_millis(10));
         }
@@ -1397,14 +1413,14 @@ mod tests {
 
     #[test]
     fn another_film_with_the_same_size_and_date_is_not_replaced() {
-        swapped_while_waiting(true, None);
+        swapped_while_waiting(true, false);
     }
 
     /// A queue saved by an older version converts, but replaces nothing.
     #[test]
     fn a_resumed_queue_without_fingerprints_replaces_nothing() {
-        swapped_while_waiting(true, Some(HashMap::new()));
-        swapped_while_waiting(false, Some(HashMap::new()));
+        swapped_while_waiting(true, true);
+        swapped_while_waiting(false, true);
     }
 
     /// The case that lost subtitles for good: a track compressed by mkvmerge

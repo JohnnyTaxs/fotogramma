@@ -377,12 +377,35 @@ pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
     }
 }
 
-/// Finds what earlier conversions made. It keeps the list of names of the
-/// folders it had to look into, so one is made for a whole scan: a folder is
-/// listed once, not once for every video in it.
+/// What earlier conversions made from `sources`, with the output folder of the
+/// settings: each original with its result. See [`EarlierResults::find`].
+pub fn earlier_results<'a>(
+    sources: impl Iterator<Item = &'a Path>,
+    configured: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut earlier = EarlierResults::default();
+    let mut originals: HashMap<PathBuf, Vec<&Path>> = HashMap::new();
+    for source in sources {
+        if let Some(result) = earlier.find(source, &output_dir_for(source, configured)) {
+            originals.entry(result).or_default().push(source);
+        }
+    }
+    // With one folder for everything, `a/film.mp4` and `b/film.mp4` can point
+    // to one result. It has one original, and nobody can say which.
+    let found = originals.into_iter().filter_map(|(result, sources)| {
+        let [source] = sources[..] else { return None };
+        Some((source.to_path_buf(), result))
+    });
+    found.collect()
+}
+
+/// Finds what earlier conversions made. It keeps the names of the folders it
+/// had to look into, so one is made for a whole scan: a folder is listed once,
+/// not once for every video in it.
 #[derive(Default)]
-pub struct EarlierResults {
-    folders: HashMap<PathBuf, Vec<OsString>>,
+struct EarlierResults {
+    /// The names of the videos of each folder, by their lowercase stem.
+    folders: HashMap<PathBuf, HashMap<String, Vec<OsString>>>,
 }
 
 /// Whether two files can have one date. FAT keeps it in steps of two seconds.
@@ -406,7 +429,7 @@ impl EarlierResults {
     /// `S01E01`, a folder can hold `film.mp4` and `film.mkv`, and the original
     /// can be a newer edition by now. The date has to match too: a converted
     /// file always gets the one of its original.
-    pub fn find(&mut self, source: &Path, output_dir: &Path) -> Option<PathBuf> {
+    fn find(&mut self, source: &Path, output_dir: &Path) -> Option<PathBuf> {
         let source_time = modified(source);
         let result = ["mkv", "mp4"].iter().find_map(|extension| {
             (0..)
@@ -434,24 +457,29 @@ impl EarlierResults {
         let (Some(folder), Some(own)) = (source.parent(), source.file_name()) else {
             return Vec::new();
         };
+        let stem = |name: &OsStr| Path::new(name).file_stem().map(lowercase);
         let names = self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            let mut names: HashMap<String, Vec<OsString>> = HashMap::new();
             let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-            entries.map(|entry| entry.file_name()).collect()
+            for name in entries.map(|entry| entry.file_name()) {
+                let extension = extension_of(Path::new(&name));
+                if crate::scanner::VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+                    let stem = stem(&name).unwrap_or_default();
+                    names.entry(stem).or_default().push(name);
+                }
+            }
+            names
         });
+        let names = stem(own).and_then(|stem| names.get(&stem));
+        let names = names.map(Vec::as_slice).unwrap_or_default();
         // An imported list can write the name in another way than the disk,
         // where capitals do not count: that entry is the source too.
         let listed = names.iter().any(|name| name == own);
         let is_source =
             |name: &OsStr| name == own || (!listed && lowercase(name) == lowercase(own));
-        let stem = |name: &OsStr| Path::new(name).file_stem().map(lowercase);
         names
             .iter()
-            .filter(|name| {
-                let extension = extension_of(Path::new(name));
-                crate::scanner::VIDEO_EXTENSIONS.contains(&extension.as_str())
-                    && stem(name) == stem(own)
-                    && !is_source(name)
-            })
+            .filter(|name| !is_source(name))
             .map(|name| folder.join(name))
             .filter(|path| path.is_file())
             .collect()
@@ -1080,6 +1108,30 @@ mod tests {
             put(other.file_name().unwrap().to_str().unwrap(), 1_000_009);
             assert_eq!(existing_output(&one, &directory), Some(result));
         }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn one_result_is_never_given_to_two_originals() {
+        let directory = std::env::temp_dir().join(format!("foto-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let put = |name: &str| {
+            let path = directory.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, name).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            file.set_modified(time).unwrap();
+            path
+        };
+        let (one, other) = (put("a/film.mp4"), put("b/film.mp4"));
+        let (alone, result) = (put("b/other.mp4"), put("out/other.h265.mkv"));
+        put("out/film.h265.mkv");
+        let sources = [&one, &other, &alone].map(PathBuf::as_path);
+        assert_eq!(
+            earlier_results(sources.into_iter(), &directory.join("out")),
+            [(alone, result)]
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 
