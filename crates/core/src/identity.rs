@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /// Size and date of a file, to notice that it changed meanwhile.
@@ -74,10 +74,10 @@ pub struct Originals(Arc<OriginalsRead>);
 struct OriginalsRead {
     /// `None` for one that could not be read, or that a saved queue lacks: it
     /// is never replaced.
-    found: Mutex<HashMap<PathBuf, Option<Fingerprint>>>,
-    /// Held while one is read: with two readers of the same file the one that
-    /// opened it later, and maybe found another film, could end first.
-    reading: Mutex<()>,
+    ///
+    /// A second reader of a file waits for the first: having opened it later,
+    /// it could have found another film. The map is never locked meanwhile.
+    found: Mutex<HashMap<PathBuf, Arc<OnceLock<Option<Fingerprint>>>>>,
     started: AtomicBool,
     finished: AtomicBool,
     stopped: AtomicBool,
@@ -90,15 +90,14 @@ impl Originals {
         saved: &HashMap<PathBuf, Fingerprint>,
     ) -> Self {
         let originals = Self::default();
-        originals.found().extend(
-            paths
-                .into_iter()
-                .map(|path| (path.clone(), saved.get(path).cloned())),
-        );
+        originals.found().extend(paths.into_iter().map(|path| {
+            let content = OnceLock::from(saved.get(path).cloned());
+            (path.clone(), Arc::new(content))
+        }));
         originals
     }
 
-    fn found(&self) -> MutexGuard<'_, HashMap<PathBuf, Option<Fingerprint>>> {
+    fn found(&self) -> MutexGuard<'_, HashMap<PathBuf, Arc<OnceLock<Option<Fingerprint>>>>> {
         self.0.found.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -133,16 +132,8 @@ impl Originals {
 
     /// What `path` held when it was first asked for.
     pub fn of(&self, path: &Path) -> Option<Fingerprint> {
-        let known = || self.found().get(path).cloned();
-        if let Some(found) = known() {
-            return found;
-        }
-        let _reading = self.0.reading.lock();
-        known().unwrap_or_else(|| {
-            let read = Fingerprint::of(path).ok();
-            self.found().insert(path.to_path_buf(), read.clone());
-            read
-        })
+        let content = self.found().entry(path.to_path_buf()).or_default().clone();
+        content.get_or_init(|| Fingerprint::of(path).ok()).clone()
     }
 
     /// Those known so far.
@@ -150,7 +141,7 @@ impl Originals {
         let found = self.found();
         let known = found
             .iter()
-            .filter_map(|(path, content)| Some((path.clone(), content.clone()?)));
+            .filter_map(|(path, content)| Some((path.clone(), content.get()?.clone()?)));
         known.collect()
     }
 }

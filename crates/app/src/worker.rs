@@ -951,6 +951,7 @@ impl Job<'_> {
             self.ffmpeg,
             Some(self.cancel),
             &mut |decoded| {
+                (self.meanwhile)();
                 let Some(duration) = self.video.duration.filter(|value| *value > 0.0) else {
                     return;
                 };
@@ -959,7 +960,6 @@ impl Job<'_> {
                     return;
                 }
                 last_sent = Some(std::time::Instant::now());
-                (self.meanwhile)();
                 self.send(ConversionMessage::VerificationProgress {
                     index: self.index,
                     percent: ((decoded / duration) * 100.0).round().clamp(0.0, 99.0) as u8,
