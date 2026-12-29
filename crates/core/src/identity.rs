@@ -75,6 +75,9 @@ struct OriginalsRead {
     /// `None` for one that could not be read, or that a saved queue lacks: it
     /// is never replaced.
     found: Mutex<HashMap<PathBuf, Option<Fingerprint>>>,
+    /// Held while one is read: with two readers of the same file the one that
+    /// opened it later, and maybe found another film, could end first.
+    reading: Mutex<()>,
     started: AtomicBool,
     finished: AtomicBool,
     stopped: AtomicBool,
@@ -130,16 +133,16 @@ impl Originals {
 
     /// What `path` held when it was first asked for.
     pub fn of(&self, path: &Path) -> Option<Fingerprint> {
-        if let Some(found) = self.found().get(path) {
-            return found.clone();
+        let known = || self.found().get(path).cloned();
+        if let Some(found) = known() {
+            return found;
         }
-        // Not under the lock: a share can take its time. Of two readers the
-        // first to finish counts.
-        let read = Fingerprint::of(path).ok();
-        self.found()
-            .entry(path.to_path_buf())
-            .or_insert(read)
-            .clone()
+        let _reading = self.0.reading.lock();
+        known().unwrap_or_else(|| {
+            let read = Fingerprint::of(path).ok();
+            self.found().insert(path.to_path_buf(), read.clone());
+            read
+        })
     }
 
     /// Those known so far.

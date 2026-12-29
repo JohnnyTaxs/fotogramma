@@ -378,24 +378,32 @@ pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
 }
 
 /// What earlier conversions made from `sources`, with the output folder of the
-/// settings: each original with its result. See [`EarlierResults::find`].
+/// settings: each original with its result. See [`EarlierResults::look_for`].
 pub fn earlier_results<'a>(
     sources: impl Iterator<Item = &'a Path>,
     configured: &Path,
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut earlier = EarlierResults::default();
-    let mut originals: HashMap<PathBuf, Vec<&Path>> = HashMap::new();
+    let mut originals: HashMap<PathBuf, Vec<(&Path, PathBuf, bool)>> = HashMap::new();
     for source in sources {
-        if let Some(result) = earlier.find(source, &output_dir_for(source, configured)) {
-            originals.entry(result).or_default().push(source);
+        if let Some((result, twin)) = earlier.look_for(source, &output_dir_for(source, configured))
+        {
+            // As the disk writes it: `Film.h265.mkv` can be `film.h265.mkv`.
+            let file = result.canonicalize().unwrap_or_else(|_| result.clone());
+            let claims = originals.entry(file).or_default();
+            claims.push((source, result, twin));
         }
     }
     // With one folder for everything, `a/film.mp4` and `b/film.mp4` can point
     // to one result. It has one original, and nobody can say which.
-    let found = originals.into_iter().filter_map(|(result, sources)| {
-        let [source] = sources[..] else { return None };
-        Some((source.to_path_buf(), result))
-    });
+    let found = originals
+        .into_values()
+        .filter_map(|mut claims| match claims.pop() {
+            Some((source, result, false)) if claims.is_empty() => {
+                Some((source.to_path_buf(), result))
+            }
+            _ => None,
+        });
     found.collect()
 }
 
@@ -429,7 +437,9 @@ impl EarlierResults {
     /// `S01E01`, a folder can hold `film.mp4` and `film.mkv`, and the original
     /// can be a newer edition by now. The date has to match too: a converted
     /// file always gets the one of its original.
-    fn find(&mut self, source: &Path, output_dir: &Path) -> Option<PathBuf> {
+    ///
+    /// Also says whether another video of the folder could have made it.
+    fn look_for(&mut self, source: &Path, output_dir: &Path) -> Option<(PathBuf, bool)> {
         let source_time = modified(source);
         let result = ["mkv", "mp4"].iter().find_map(|extension| {
             (0..)
@@ -448,7 +458,7 @@ impl EarlierResults {
             let time = modified(other);
             same_date(time, source_time) || same_date(time, result_time)
         });
-        (!twin).then_some(result)
+        Some((result, twin))
     }
 
     /// The other videos of the folder that would give their result the same
@@ -492,7 +502,8 @@ fn lowercase(name: &OsStr) -> String {
 
 /// [`EarlierResults::find`] for a single file.
 pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
-    EarlierResults::default().find(source, output_dir)
+    let found = EarlierResults::default().look_for(source, output_dir);
+    found.and_then(|(result, twin)| (!twin).then_some(result))
 }
 
 /// `name.h265.mkv`, then `name (1).h265.mkv` and so on. The name is kept as
@@ -1124,14 +1135,30 @@ mod tests {
             file.set_modified(time).unwrap();
             path
         };
-        let (one, other) = (put("a/film.mp4"), put("b/film.mp4"));
-        let (alone, result) = (put("b/other.mp4"), put("out/other.h265.mkv"));
         put("out/film.h265.mkv");
-        let sources = [&one, &other, &alone].map(PathBuf::as_path);
-        assert_eq!(
-            earlier_results(sources.into_iter(), &directory.join("out")),
-            [(alone, result)]
-        );
+        let (alone, result) = (put("b/other.mp4"), put("out/other.h265.mkv"));
+        let one = put("a/film.mp4");
+        for others in [
+            &["b/film.mp4"][..],
+            &["b/Film.mp4"],
+            &["b/film.mp4", "b/film.mkv"],
+        ] {
+            let others: Vec<PathBuf> = others.iter().map(|name| put(name)).collect();
+            // Where capitals count `b/Film.mp4` has no result at all.
+            if !directory.join("out/Film.h265.mkv").is_file() && others[0].ends_with("Film.mp4") {
+                std::fs::remove_file(&others[0]).unwrap();
+                continue;
+            }
+            let sources = [&one, &alone].into_iter().chain(&others);
+            assert_eq!(
+                earlier_results(sources.map(PathBuf::as_path), &directory.join("out")),
+                [(alone.clone(), result.clone())],
+                "{others:?}"
+            );
+            for other in &others {
+                std::fs::remove_file(other).unwrap();
+            }
+        }
         let _ = std::fs::remove_dir_all(&directory);
     }
 

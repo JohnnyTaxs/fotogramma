@@ -568,7 +568,7 @@ struct Job<'a> {
     before: Option<FileStamp>,
     /// What it held when the queue started; only for a replacement.
     content: Option<&'a Fingerprint>,
-    /// Called now and then during the encoding.
+    /// Called now and then during the encoding and the verification.
     meanwhile: &'a dyn Fn(),
     profile: ConversionProfile,
     /// Empty: a folder next to each original.
@@ -959,6 +959,7 @@ impl Job<'_> {
                     return;
                 }
                 last_sent = Some(std::time::Instant::now());
+                (self.meanwhile)();
                 self.send(ConversionMessage::VerificationProgress {
                     index: self.index,
                     percent: ((decoded / duration) * 100.0).round().clamp(0.0, 99.0) as u8,
