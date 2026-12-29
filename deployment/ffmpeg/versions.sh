@@ -11,6 +11,15 @@ FFMPEG_URL="https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
 X265_VERSION="4.4"
 X265_SHA256="b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee"
 X265_URL="https://github.com/Multicorewareinc/x265/releases/download/$X265_VERSION/x265_$X265_VERSION.tar.gz"
+# The changes build_x265.sh makes to that source. Raise it with every change
+# there: a library built with other ones is built again.
+X265_PATCHES="2"
+
+# x265_is_built <prefix>: whether the library there has this version and patches.
+x265_is_built() {
+  [ -f "$1/lib/pkgconfig/x265.pc" ] &&
+    [ "$(cat "$1/fotogramma-patches" 2>/dev/null)" = "$X265_VERSION-$X265_PATCHES" ]
+}
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then

@@ -11,6 +11,7 @@ pub mod conversion;
 pub mod export;
 pub mod formatting;
 pub mod i18n;
+pub mod identity;
 pub mod media_tools;
 pub mod paths;
 pub mod queue;

@@ -65,7 +65,7 @@ On macOS, `tool_environment()` points `DYLD_LIBRARY_PATH` at the tool folder whe
 - `+faststart` only for MP4;
 - `-progress pipe:1` for native progress reporting.
 
-`allocate_output_path()` adds `.h265` and a numeric suffix when the destination exists. `allocate_partial_path()` names the temporary file every conversion writes to, in the destination folder; `finish_output()` gives it its final name only after the checks, without overwriting. Every failure removes it. `output_dir_for()` turns an empty destination into a `Fotogramma-H265` folder next to each original; `existing_output()` recognises a file already converted, by name and date.
+`allocate_output_path()` adds `.h265` and a numeric suffix when the destination exists. `allocate_partial_path()` names the temporary file every conversion writes to, in the destination folder; `finish_output()` gives it its final name only after the checks, without overwriting. Every failure removes it. `output_dir_for()` turns an empty destination into a `Fotogramma-H265` folder next to each original; `existing_output()`, and `earlier_results()` for a whole scan, recognise a file already converted, by name and date; a result that two originals could have made is given to none.
 
 ### `crates/core/src/streams.rs`
 
@@ -119,12 +119,12 @@ When the queue holds more than one file, the progress dialog offers **Show resul
 
 Every conversion is checked, not only a replacement:
 
-1. `source_errors()` looks for read errors in the encoder's messages. The original is then never replaced: the new file is kept next to it with a note.
+1. `is_source_error()` looks for read errors in the encoder's messages. The original is then never replaced: the new file is kept next to it with a note.
 2. `validate_conversion_output()` checks HEVC, the duration, that no frame was dropped, the tracks against the `StreamPlan`, the timecode and chapters, the MD5 of every copied track against the source (`streamhash` muxer), and a full decode with `-xerror` whose frame count must equal the encoder's. Any error message fails it, whatever the exit code. It reports the seconds decoded so far and kills the decode when the cancel flag is set.
-3. `check_replaceable()` and a `FileStamp` (size and date, taken before the conversion) refuse a link and an original that changed meanwhile.
+3. `check_replaceable()`, a `FileStamp` (size and date, taken before the conversion) and a `Fingerprint` (size and a hash of the start, the middle and the end, read on a thread of its own from the moment the batch is queued, and kept in `queue.json`) refuse a link, a name with no room for the backup's ending, and an original that changed meanwhile.
 4. `replace_verified_output()` syncs the new file, copies the attributes, keeps the original as `.fotogramma-backup` (a hard link where the disk allows it, so the path never disappears), moves the `.partial` over the original path, checks again, and only then deletes the backup.
 
-If any test fails, no replacement occurs. If the final check fails, the backup restores the original. After a crash in the middle the backup stays, and the next scan reports it: the app does not guess which file is the good one.
+If any test fails, no replacement occurs. If the final check fails, the backup restores the original. A network share can move a file and lose the answer: what is there is then recognised by its fingerprint, and when it is not, nothing more is renamed or deleted and the message names the two paths. After a crash in the middle the backup stays, and the next scan reports it: the app does not guess which file is the good one.
 
 ### `crates/app/src/app.rs`
 

@@ -50,12 +50,15 @@ fn english_uses_english_separators_labels_and_messages() {
     );
     assert_eq!(custom.label, "Custom");
 
-    let (replaced, message) = fotogramma_core::verification::replace_verified_output(
+    let refused = fotogramma_core::verification::replace_verified_output(
         std::path::Path::new("/"),
         std::path::Path::new("/tmp/x"),
         None,
+        None,
         std::path::Path::new("/missing"),
     );
-    assert!(!replaced);
-    assert!(message.contains("Replacement is only available"));
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("Replacement is only available"));
 }

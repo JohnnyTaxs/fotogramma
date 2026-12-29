@@ -31,7 +31,7 @@ if [ ! -d "$SRC" ]; then
 fi
 
 X265_PREFIX="$WORK/x265-$X265_VERSION"
-if [ ! -f "$X265_PREFIX/lib/pkgconfig/x265.pc" ]; then
+if ! x265_is_built "$X265_PREFIX"; then
   "$HERE/build_x265.sh" "$X265_PREFIX"
 fi
 export PKG_CONFIG_PATH="$X265_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

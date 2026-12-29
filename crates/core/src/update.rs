@@ -382,15 +382,14 @@ impl InstallTarget {
     fn staging_directory(&self) -> Option<PathBuf> {
         Some(self.path.parent()?.join(".fotogramma-update"))
     }
-
-    fn staged_name(&self) -> &'static str {
-        if cfg!(target_os = "macos") {
-            "Fotogramma.app"
-        } else {
-            "Fotogramma"
-        }
-    }
 }
+
+/// The new copy inside the staging folder, as the packages name it.
+const STAGED_NAME: &str = if cfg!(target_os = "macos") {
+    "Fotogramma.app"
+} else {
+    "Fotogramma"
+};
 
 /// Unpack `archive` next to the installed copy (same filesystem, so the final
 /// swap is a rename) and return the new copy. Fails without touching the
@@ -402,9 +401,15 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
             "Invalid install location."
         )
     })?;
-    clear_staging(target, &staging);
+    clear_staging(&staging);
     if staging.symlink_metadata().is_ok() {
         return Err(already_there(&staging));
+    }
+    // Elsewhere `check_swap` says it below. The swap would leave this copy as
+    // it is, with nobody there to tell why the update did not happen.
+    let old = old_copy(&target.path);
+    if cfg!(target_os = "macos") && old.symlink_metadata().is_ok() {
+        return Err(already_there(&old));
     }
     let made = fs::create_dir(&staging).and_then(|()| fs::write(staging.join(STAGING_MARK), ""));
     made.map_err(|error| {
@@ -414,7 +419,7 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
         )
     })?;
     let result = unpack(archive, &staging).and_then(|()| {
-        let staged = staging.join(target.staged_name());
+        let staged = staging.join(STAGED_NAME);
         let executable = if cfg!(target_os = "macos") {
             staged.join("Contents/MacOS/fotogramma")
         } else if cfg!(windows) {
@@ -442,7 +447,7 @@ pub fn stage(archive: &Path, target: &InstallTarget) -> Result<PathBuf, String> 
     match result {
         Ok(staged) => Ok(staged),
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
+            remove_unpacked(archive, &staging);
             Err(error)
         }
     }
@@ -473,6 +478,7 @@ fn verify_signature(staged: &Path) -> Result<(), String> {
     let status = Command::new("codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(staged)
+        .stderr(Stdio::null())
         .status()
         .map_err(|error| error.to_string())?;
     status.success().then_some(()).ok_or_else(|| {
@@ -496,23 +502,88 @@ fn already_there(path: &Path) -> String {
 const STAGING_MARK: &str = ".fotogramma-staging";
 
 /// Remove the staging folder, if it holds nothing but the application's own.
-fn clear_staging(target: &InstallTarget, staging: &Path) {
-    let own = [
-        target.staged_name(),
-        STAGING_MARK,
-        "swap.sh",
-        "__MACOSX",
-        ".DS_Store",
-    ];
-    let marked = staging.join(STAGING_MARK).is_file();
-    let only_own = fs::read_dir(staging).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .all(|entry| own.iter().any(|name| entry.file_name() == *name))
-    });
-    if marked && only_own && !staging.is_symlink() {
-        let _ = fs::remove_dir_all(staging);
+fn clear_staging(staging: &Path) {
+    if staging.is_symlink() || !staging.join(STAGING_MARK).is_file() {
+        return;
     }
+    let staged = staging.join(STAGED_NAME);
+    let only_own = fs::read_dir(staging).is_ok_and(|entries| {
+        entries.flatten().all(|entry| {
+            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            let own = [STAGING_MARK, "swap.sh", ".DS_Store"];
+            entry.path() == staged || (is_file && own.iter().any(|name| entry.file_name() == *name))
+        })
+    });
+    if !only_own || (staged.symlink_metadata().is_ok() && !remove_copy(&staged)) {
+        return;
+    }
+    for name in [STAGING_MARK, "swap.sh", ".DS_Store"] {
+        let _ = fs::remove_file(staging.join(name));
+    }
+    let _ = fs::remove_dir(staging);
+}
+
+/// Remove a whole copy of the application, if it holds nothing else, and say
+/// whether it is gone. On macOS the signature proves it: it covers every file
+/// of the bundle, and any other breaks it. Elsewhere the package has a list.
+///
+/// The files are listed before the proof and deleted one by one: one that
+/// arrives meanwhile is never deleted. The same rule is in `SWAP_SCRIPT`.
+fn remove_copy(copy: &Path) -> bool {
+    if copy.is_symlink() || !copy.is_dir() {
+        return false;
+    }
+    let files = files_under(copy);
+    let proven = if files.is_empty() {
+        // After a swap: only empty folders are left.
+        true
+    } else if cfg!(target_os = "macos") {
+        is_bundle(copy) && !has_unsealed(copy) && verify_signature(copy).is_ok()
+    } else {
+        let own = own_files(copy);
+        files.iter().all(|file| own.contains(file))
+    };
+    if proven {
+        remove_files(copy, &files);
+    }
+    copy.symlink_metadata().is_err()
+}
+
+/// The two places of a bundle that `codesign` does not look into. The
+/// application has neither.
+fn has_unsealed(bundle: &Path) -> bool {
+    let contents = bundle.join("Contents");
+    contents.join("_MASReceipt").symlink_metadata().is_ok()
+        || contents.join("CodeResources").is_dir()
+}
+
+/// Delete `files` of `root`, never through a link, and the folders this empties.
+fn remove_files<'a>(root: &Path, files: impl IntoIterator<Item = &'a PathBuf>) {
+    for file in files {
+        if !passes_a_link(root, file) {
+            let _ = fs::remove_file(root.join(file));
+        }
+    }
+    remove_empty_folders(root);
+}
+
+/// Remove what [`stage`] unpacked before it failed: the files the archive
+/// names. It may be half of a copy, which nothing else can recognise.
+fn remove_unpacked(archive: &Path, staging: &Path) {
+    let names: Vec<PathBuf> = fs::File::open(archive)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .map(|zip| {
+            let names = zip.file_names().flatten();
+            names.map(|name| PathBuf::from(name.as_ref())).collect()
+        })
+        .unwrap_or_default();
+    let inside = |path: &&PathBuf| {
+        let mut parts = path.components();
+        parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    let mark = PathBuf::from(STAGING_MARK);
+    remove_files(staging, names.iter().filter(inside).chain([&mark]));
 }
 
 /// Remove what an interrupted update left behind: the staging folder, and the
@@ -521,30 +592,27 @@ fn clear_staging(target: &InstallTarget, staging: &Path) {
 /// application's own is touched.
 pub fn clean_staging(target: &InstallTarget) {
     if let Some(staging) = target.staging_directory() {
-        clear_staging(target, &staging);
+        clear_staging(&staging);
     }
     let old = old_copy(&target.path);
     if old.is_symlink() || !old.is_dir() {
         return;
     }
     if cfg!(target_os = "macos") {
-        if is_bundle(&old) && is_bundle(&target.path) {
-            let _ = fs::remove_dir_all(old);
+        if is_bundle(&target.path) {
+            remove_copy(&old);
         }
     } else if !old.join(UNFINISHED).exists() {
         // Versions up to 2.13 moved the whole folder here, also the files
         // the user had put in it: those stay.
         let mut own = own_files(&target.path);
         own.extend(own_files(&old));
-        for file in own.iter().filter(|file| !passes_a_link(&old, file)) {
-            let _ = fs::remove_file(old.join(file));
-        }
-        remove_empty_folders(&old);
+        remove_files(&old, &own);
     }
 }
 
-/// Whether a folder is a macOS copy of the application and nothing else. The
-/// same rule is in `SWAP_SCRIPT`.
+/// Whether a folder looks like a macOS copy of the application. Enough to
+/// move it, not to delete it: see [`remove_copy`].
 fn is_bundle(path: &Path) -> bool {
     let only_contents = fs::read_dir(path).is_ok_and(|entries| {
         entries
@@ -623,12 +691,13 @@ fn old_copy(installed: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Delete a folder, trying again while something still holds a file in it.
-fn remove_with_retries(path: &Path, tries: u32, delay: Duration) {
+/// Run `remove` until `path` is gone, as long as something still holds a file
+/// in it.
+fn remove_with_retries(path: &Path, tries: u32, delay: Duration, remove: impl Fn()) {
     for attempt in 0..tries {
-        match fs::remove_dir_all(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {}
-            _ => return,
+        remove();
+        if path.symlink_metadata().is_err() {
+            return;
         }
         if attempt + 1 < tries {
             std::thread::sleep(delay);
@@ -642,19 +711,50 @@ const SWAP_SCRIPT: &str = r#"#!/bin/sh
 # $5 "1" to start the new version afterwards.
 while kill -0 "$1" 2>/dev/null; do sleep 0.3; done
 old="$2.fotogramma-old"
+# Delete a copy of the application that holds nothing else, as remove_copy()
+# does: list its files, let the signature prove that they are all its own, and
+# delete those. Anything else, or anything that arrives meanwhile, stays.
+discard() {
+  if [ -L "$1" ] || [ ! -f "$1/Contents/MacOS/fotogramma" ]; then return 1; fi
+  if [ -e "$1/Contents/_MASReceipt" ] || [ -L "$1/Contents/_MASReceipt" ]; then return 1; fi
+  if [ -d "$1/Contents/CodeResources" ]; then return 1; fi
+  list=$(mktemp) || return 1
+  if find "$1" ! -type d -print0 >"$list" &&
+    codesign --verify --deep --strict "$1" 2>/dev/null; then
+    xargs -0 rm -f <"$list"
+    find "$1" -depth -type d -exec rmdir {} \; 2>/dev/null
+  fi
+  rm -f "$list"
+  [ ! -e "$1" ]
+}
 swap() {
   if [ -e "$old" ] || [ -L "$old" ]; then
     # Only an old copy of the application may be moved or deleted.
     if [ -L "$old" ] || [ ! -f "$old/Contents/MacOS/fotogramma" ]; then return; fi
     if [ "$(ls -A "$old")" != "Contents" ]; then return; fi
     # An earlier swap that failed half way: that copy is the only one.
-    if [ ! -e "$1" ]; then mv "$old" "$1" || return; else rm -rf "$old" || return; fi
+    if [ ! -e "$1" ]; then mv "$old" "$1" || return; else discard "$old" || return; fi
   fi
+  # The folder may have changed while the application was closing.
+  if [ -L "$3" ] || [ ! -f "$3/.fotogramma-staging" ]; then return; fi
+  if [ -L "$2" ] || [ ! -f "$2/Contents/MacOS/fotogramma" ]; then return; fi
+  codesign --verify --deep --strict "$2" 2>/dev/null || return
   mv "$1" "$old" || return
-  if mv "$2" "$1"; then rm -rf "$old"; else mv "$old" "$1"; fi
+  if mv "$2" "$1"; then discard "$old"; else mv "$old" "$1"; fi
 }
-swap "$2" "$3"
-rm -rf "$4"
+clear_staging() {
+  if [ -L "$1" ] || [ ! -f "$1/.fotogramma-staging" ]; then return; fi
+  if find "$1" -mindepth 1 -maxdepth 1 ! -name Fotogramma.app ! -name .fotogramma-staging \
+    ! -name swap.sh ! -name .DS_Store | grep -q .; then return; fi
+  # Still there when the swap could not take it.
+  if [ -e "$1/Fotogramma.app" ] || [ -L "$1/Fotogramma.app" ]; then
+    discard "$1/Fotogramma.app" || return
+  fi
+  rm -f "$1/.fotogramma-staging" "$1/swap.sh" "$1/.DS_Store"
+  rmdir "$1"
+}
+swap "$2" "$3" "$4"
+clear_staging "$4"
 if [ "$5" = "1" ]; then
   open "$2"
 fi
@@ -801,8 +901,8 @@ fn apply_swap_with(
     // It holds only the files moved above. One can still be locked by the
     // process that just quit (or by an antivirus scan): keep trying, and the
     // next start removes what is left.
-    remove_with_retries(&old, tries.min(40), delay);
-    remove_with_retries(staging, tries.min(40), delay);
+    remove_with_retries(&old, tries.min(40), delay, || remove_files(&old, &leaving));
+    remove_with_retries(staging, tries.min(40), delay, || clear_staging(staging));
     Ok(())
 }
 
@@ -1089,34 +1189,214 @@ mod tests {
         assert_eq!(target.path, Path::new("/Applications/Fotogramma.app"));
     }
 
+    /// A copy of the application that says `text`, signed as the real one is
+    /// on macOS and with its list of files elsewhere.
+    fn make_copy(path: &Path, text: &str) {
+        let write = |file: &str, text: &str| {
+            let file = path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        };
+        if !cfg!(target_os = "macos") {
+            write("fotogramma", text);
+            write("bin/ffmpeg", text);
+            write(FILE_LIST, &format!("fotogramma\nbin/ffmpeg\n{FILE_LIST}\n"));
+            return;
+        }
+        write("Contents/Resources/version", text);
+        write(
+            "Contents/Info.plist",
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>fotogramma</string>
+            <key>CFBundleIdentifier</key><string>test.fotogramma</string>
+            <key>CFBundlePackageType</key><string>APPL</string></dict></plist>"#,
+        );
+        fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+        fs::copy("/usr/bin/true", path.join("Contents/MacOS/fotogramma")).unwrap();
+        let signed = Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-", "--timestamp=none"])
+            .arg(path)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(signed.success());
+    }
+
+    /// Where a user could leave a film inside a copy of the application.
+    const FILMS: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "film.mkv",
+            "Contents/film.mkv",
+            "Contents/MacOS/film.mkv",
+            "Contents/Resources/film.mkv",
+            "Contents/Resources/Films/film.mkv",
+            // `codesign` does not look into these two.
+            "Contents/_MASReceipt/film.mkv",
+            "Contents/CodeResources/film.mkv",
+        ]
+    } else {
+        &["film.mkv", "bin/film.mkv", "Films/film.mkv"]
+    };
+
+    /// A whole staging folder, marked, with a new copy in it.
+    fn make_staging(directory: &Path) -> (InstallTarget, PathBuf, PathBuf) {
+        let target = InstallTarget {
+            path: directory.join(STAGED_NAME),
+        };
+        let staging = target.staging_directory().unwrap();
+        let staged = staging.join(STAGED_NAME);
+        make_copy(&staged, "new");
+        fs::write(staging.join(STAGING_MARK), "").unwrap();
+        (target, staging, staged)
+    }
+
+    fn put_film(copy: &Path, place: &str) -> PathBuf {
+        let film = copy.join(place);
+        fs::create_dir_all(film.parent().unwrap()).unwrap();
+        fs::write(&film, "mine").unwrap();
+        film
+    }
+
+    #[test]
+    fn a_film_inside_a_leftover_copy_is_never_deleted() {
+        let directory = scratch("films");
+        for place in FILMS {
+            let _ = fs::remove_dir_all(&directory);
+            let (target, staging, staged) = make_staging(&directory);
+            let old = old_copy(&target.path);
+            make_copy(&target.path, "installed");
+            make_copy(&old, "old");
+            let films = [put_film(&staged, place), put_film(&old, place)];
+            clean_staging(&target);
+            for film in &films {
+                assert_eq!(fs::read_to_string(film).unwrap(), "mine", "{place}");
+            }
+            // Without it both are recognised, and go.
+            for film in &films {
+                fs::remove_file(film).unwrap();
+                let folder = film.parent().unwrap();
+                if fs::read_dir(folder).unwrap().next().is_none() {
+                    fs::remove_dir(folder).unwrap();
+                }
+            }
+            if cfg!(target_os = "macos") {
+                clean_staging(&target);
+                assert!(!staging.exists() && !old.exists(), "{place}");
+            }
+            assert!(target.path.exists());
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_folder_with_a_name_of_the_application_is_not_its_own() {
+        let directory = scratch("folder-names");
+        for name in ["__MACOSX", "swap.sh", ".DS_Store"] {
+            let _ = fs::remove_dir_all(&directory);
+            let (target, staging, _) = make_staging(&directory);
+            let film = put_film(&staging.join(name), "film.mkv");
+            clean_staging(&target);
+            assert!(film.exists(), "{name}");
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_used_leaves_no_staging_folder() {
+        use zip::write::SimpleFileOptions;
+        let directory = scratch("stage-fail");
+        let archive = directory.join("a.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        for name in ["Something/else", "readme"] {
+            let options = SimpleFileOptions::default();
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer.finish().unwrap();
+        let target = InstallTarget {
+            path: directory.join(STAGED_NAME),
+        };
+        assert!(stage(&archive, &target).is_err());
+        assert!(!target.staging_directory().unwrap().exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn version_of(copy: &Path) -> String {
+        fs::read_to_string(copy.join("Contents/Resources/version")).unwrap_or_default()
+    }
+
+    /// Run the script to its end. No process has the id it waits for.
+    #[cfg(target_os = "macos")]
+    fn run_script(target: &InstallTarget, staged: &Path) {
+        let staging = target.staging_directory().unwrap();
+        fs::write(staging.join("swap.sh"), SWAP_SCRIPT).unwrap();
+        let status = Command::new("/bin/sh")
+            .arg(staging.join("swap.sh"))
+            .args(["999999".as_ref(), target.path.as_os_str()])
+            .args([staged, &staging])
+            .arg("0")
+            .status();
+        assert!(status.is_ok());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_swap_script_replaces_the_copy_and_cleans_up() {
         let directory = scratch("swap");
-        let installed = directory.join("Fotogramma");
-        let staging = directory.join(".fotogramma-update");
-        let staged = staging.join("Fotogramma");
-        fs::create_dir_all(&installed).unwrap();
-        fs::create_dir_all(&staged).unwrap();
-        fs::write(installed.join("version"), "old").unwrap();
-        fs::write(staged.join("version"), "new").unwrap();
-        let target = InstallTarget {
-            path: installed.clone(),
-        };
+        let (target, staging, staged) = make_staging(&directory);
+        make_copy(&target.path, "old");
         // No process has this id, so the script does not wait.
         spawn_swap(&target, &staged, 999_999, false).unwrap();
-        for _ in 0..100 {
+        for _ in 0..200 {
             if !staging.exists() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert_eq!(
-            fs::read_to_string(installed.join("version")).unwrap(),
-            "new"
-        );
-        assert!(!directory.join("Fotogramma.fotogramma-old").exists());
+        assert_eq!(version_of(&target.path), "new");
+        assert!(!old_copy(&target.path).exists());
         assert!(!staging.exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_swap_script_never_deletes_a_film() {
+        let directory = scratch("swap-films");
+        for place in FILMS {
+            // In the installed copy, which the script sets aside.
+            let _ = fs::remove_dir_all(&directory);
+            let (target, staging, staged) = make_staging(&directory);
+            make_copy(&target.path, "old");
+            put_film(&target.path, place);
+            run_script(&target, &staged);
+            let old = old_copy(&target.path);
+            assert_eq!(version_of(&target.path), "new", "{place}");
+            assert_eq!(fs::read_to_string(old.join(place)).unwrap(), "mine");
+            assert!(!staging.exists(), "{place}");
+
+            // In a copy left by an earlier update, and in the new one, which
+            // then stays where it is.
+            let _ = fs::remove_dir_all(&directory);
+            let (target, _, staged) = make_staging(&directory);
+            make_copy(&target.path, "installed");
+            make_copy(&old, "old");
+            let films = [put_film(&old, place), put_film(&staged, place)];
+            run_script(&target, &staged);
+            assert_eq!(version_of(&target.path), "installed", "{place}");
+            for film in films {
+                assert_eq!(fs::read_to_string(film).unwrap(), "mine", "{place}");
+            }
+        }
+        // Next to the new copy.
+        let _ = fs::remove_dir_all(&directory);
+        let (target, staging, staged) = make_staging(&directory);
+        make_copy(&target.path, "old");
+        let film = put_film(&staging, "film.mkv");
+        run_script(&target, &staged);
+        assert_eq!(version_of(&target.path), "new");
+        assert!(film.exists());
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -1125,12 +1405,13 @@ mod tests {
         let directory = scratch("apply");
         let installed = directory.join("Fotogramma");
         let staging = directory.join(".fotogramma-update");
-        let staged = staging.join("Fotogramma");
+        let staged = staging.join(STAGED_NAME);
         fs::create_dir_all(&installed).unwrap();
         fs::create_dir_all(&staged).unwrap();
         fs::write(installed.join("version"), "old").unwrap();
         fs::write(installed.join(FILE_LIST), "version\n").unwrap();
         fs::write(staged.join("version"), "new").unwrap();
+        fs::write(staging.join(STAGING_MARK), "").unwrap();
         apply_swap_with(&installed, &staged, &staging, false, 2, Duration::ZERO).unwrap();
         assert_eq!(
             fs::read_to_string(installed.join("version")).unwrap(),
@@ -1296,27 +1577,16 @@ mod tests {
     #[test]
     fn a_leftover_old_copy_is_removed_at_the_next_start_without_the_users_files() {
         let directory = scratch("leftover");
-        let mac = cfg!(target_os = "macos");
-        let installed = directory.join("Fotogramma");
-        let old = old_copy(&installed);
-        let program = if mac {
-            "Contents/MacOS/fotogramma"
-        } else {
-            "fotogramma"
-        };
-        for root in [&installed, &old] {
-            fs::create_dir_all(root.join(program).parent().unwrap()).unwrap();
-            fs::write(root.join(program), "x").unwrap();
-            if !mac {
-                fs::write(root.join(FILE_LIST), format!("{program}\n{FILE_LIST}\n")).unwrap();
-            }
-        }
         let target = InstallTarget {
-            path: installed.clone(),
+            path: directory.join(STAGED_NAME),
         };
+        let installed = &target.path;
+        let old = old_copy(installed);
+        make_copy(installed, "x");
+        make_copy(&old, "x");
         clean_staging(&target);
         assert!(!old.exists());
-        assert!(installed.join(program).exists());
+        assert!(installed.exists());
 
         // Something else under one of the names stays where it is.
         let staging = target.staging_directory().unwrap();
@@ -1324,8 +1594,8 @@ mod tests {
             fs::create_dir_all(folder).unwrap();
             fs::write(folder.join("film.mkv"), "mine").unwrap();
         }
-        fs::create_dir_all(staging.join(target.staged_name())).unwrap();
-        let inside = staging.join(target.staged_name()).join("film.mkv");
+        fs::create_dir_all(staging.join(STAGED_NAME)).unwrap();
+        let inside = staging.join(STAGED_NAME).join("film.mkv");
         fs::rename(staging.join("film.mkv"), &inside).unwrap();
         clean_staging(&target);
         assert!(old.join("film.mkv").exists());
@@ -1379,13 +1649,7 @@ mod tests {
                 let target = InstallTarget {
                     path: installed.clone(),
                 };
-                spawn_swap(&target, &staged, 999_999, false).unwrap();
-                for _ in 0..100 {
-                    if !staging.exists() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                run_script(&target, &staged);
                 assert_eq!(fs::read_to_string(&mine).unwrap(), "mine");
             }
         }
@@ -1396,27 +1660,41 @@ mod tests {
     #[test]
     fn a_failed_swap_keeps_the_installed_copy() {
         let directory = scratch("swap-fail");
-        let installed = directory.join("Fotogramma");
-        fs::create_dir_all(&installed).unwrap();
-        fs::write(installed.join("version"), "old").unwrap();
-        let staging = directory.join(".fotogramma-update");
-        fs::create_dir_all(&staging).unwrap();
-        let target = InstallTarget {
-            path: installed.clone(),
-        };
-        // The new copy does not exist, so the second move fails and the first
-        // one must be undone.
-        spawn_swap(&target, &staging.join("Missing"), 999_999, false).unwrap();
-        for _ in 0..100 {
-            if !staging.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let (target, staging, staged) = make_staging(&directory);
+        make_copy(&target.path, "old");
+        // The new copy cannot leave its folder, so the second move fails and
+        // the first one must be undone.
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |mode| fs::set_permissions(&staging, fs::Permissions::from_mode(mode));
+        fs::write(staging.join("swap.sh"), SWAP_SCRIPT).unwrap();
+        allow(0o555).unwrap();
+        run_script(&target, &staged);
+        allow(0o755).unwrap();
+        assert_eq!(version_of(&target.path), "old");
+        assert!(!old_copy(&target.path).exists());
+        // Something else has taken the place of the new copy, or its folder
+        // is not the one of the update: nothing moves.
+        for unmarked in [false, true] {
+            let _ = fs::remove_dir_all(&staging);
+            make_staging(&directory);
+            let film = if unmarked {
+                fs::remove_file(staging.join(STAGING_MARK)).unwrap();
+                staged.join("Contents/MacOS/fotogramma")
+            } else {
+                fs::remove_dir_all(&staged).unwrap();
+                put_film(&staged, "film.mkv")
+            };
+            run_script(&target, &staged);
+            assert_eq!(version_of(&target.path), "old");
+            assert!(film.exists() && !old_copy(&target.path).exists());
         }
-        assert_eq!(
-            fs::read_to_string(installed.join("version")).unwrap(),
-            "old"
-        );
+        // Without a new copy the folder goes.
+        let _ = fs::remove_dir_all(&staging);
+        make_staging(&directory);
+        fs::remove_dir_all(&staged).unwrap();
+        run_script(&target, &staged);
+        assert_eq!(version_of(&target.path), "old");
+        assert!(!old_copy(&target.path).exists() && !staging.exists());
         let _ = fs::remove_dir_all(&directory);
     }
 

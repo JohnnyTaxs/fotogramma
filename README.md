@@ -183,7 +183,7 @@ If you agreed to it at the first start (or in Settings), Fotogramma asks GitHub 
 
 1. downloads the archive for your system from this repository's release;
 2. refuses it unless its SHA-256 matches `SHA256SUMS.txt`, published with every release (and, on macOS, unless the code signature is valid);
-3. after you quit, swaps the installed copy for the new one, keeps the old one if anything fails, and starts the new version. If a file of the old copy is still locked (on Windows, by the process that just quit or by an antivirus scan), the `.fotogramma-old` folder it leaves is removed at the next start.
+3. after you quit, swaps the installed copy for the new one, keeps the old one if anything fails, and starts the new version. If a file of the old copy is still locked (on Windows, by the process that just quit or by an antivirus scan), the `.fotogramma-old` folder it leaves is removed at the next start. An old copy is deleted only when it holds nothing but the app's own files: with anything else in it, it stays where it is.
 
 It needs write access to the folder that holds the app; otherwise the window shows the release page to download by hand. A copy started with `cargo run` is never replaced. **Settings → Updates** turns the startup check on or off, or checks right away, and `FOTOGRAMMA_NO_UPDATE_CHECK=1` disables it for a single run. Releases up to 2.3.0 have no updater and no checksums: install 2.4.0 by hand once.
 
@@ -222,7 +222,7 @@ The application looks for the media tools in the executable folder, `bin/` besid
 6. Convert directly (and, while it runs, minimize it and queue more) or export the list for another tool.
 7. Adjust the language, the accepted codecs, and the conversion defaults in **Settings** (*Impostazioni*).
 
-The last directory, window size, and your settings are saved in `settings.toml` under the platform configuration folder. Two other files live there: `scan-cache.json`, the cache of probe results (path, size, date, codec, resolution, duration of readable videos; turn it off or clear it in Settings), and `queue.json`, which exists only while a conversion queue runs. Nothing else about your library is stored.
+The last directory, window size, and your settings are saved in `settings.toml` under the platform configuration folder. Two other files live there: `scan-cache.json`, the cache of probe results (path, size, date, codec, resolution, duration of readable videos; turn it off or clear it in Settings), and `queue.json`, which exists only while a conversion queue runs (for a replacement it also holds a short hash of each original, to recognise it). Nothing else about your library is stored.
 
 ## Tests
 

@@ -25,10 +25,11 @@ use crate::platform::{self, PowerAction};
 use crate::settings::{Settings, KNOWN_CODECS};
 use crate::table::{self, FilterCategory, SortState, TableAction};
 use crate::theme;
-use crate::worker::{self, CheckMessage, EngineStatus, ScanMessage};
+use crate::worker::{self, CheckMessage, EngineCheck, EngineStatus, ScanMessage};
 use fotogramma_core::i18n::{set_lang, tr_str, Lang};
 use fotogramma_core::queue::{PendingQueue, QueueLock};
 use fotogramma_core::update::{self, InstallTarget};
+use fotogramma_core::verification::Originals;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Page {
@@ -86,7 +87,7 @@ pub struct FotogrammaApp {
     status: Option<(String, Instant)>,
     engine: EngineStatus,
     /// The answer about ffprobe, asked on a thread of its own.
-    engine_check: Option<Receiver<EngineStatus>>,
+    engine_check: Option<EngineCheck>,
     folder_error: Option<String>,
     conversion_dialog: Option<ConversionDialog>,
     session: Option<ConversionSession>,
@@ -279,10 +280,10 @@ impl FotogrammaApp {
     }
 
     fn poll_engine(&mut self) {
-        let Some(receiver) = &self.engine_check else {
+        let Some(check) = &self.engine_check else {
             return;
         };
-        self.engine = match receiver.try_recv() {
+        self.engine = match check.receiver.try_recv() {
             Ok(status) => status,
             Err(TryRecvError::Empty) => return,
             // The thread ended without an answer.
@@ -803,7 +804,7 @@ impl FotogrammaApp {
                             ),
                             Duration::from_secs(6),
                         );
-                        self.waiting.push(*plan);
+                        self.wait_in_queue(*plan);
                     } else {
                         self.session_minimized = false;
                         self.start_conversion(*plan, ctx);
@@ -836,6 +837,8 @@ impl FotogrammaApp {
             match dialogs::show_resume(ctx, count) {
                 Some(dialogs::ResumeChoice::Resume) => {
                     if let Some(queue) = self.resume_offer.take() {
+                        let paths = queue.videos.iter().map(|video| &video.path);
+                        let originals = Originals::resumed(paths, &queue.fingerprints);
                         let plan = ConversionPlan {
                             videos: queue.videos,
                             profile: queue.profile,
@@ -846,6 +849,7 @@ impl FotogrammaApp {
                                 min_saving_percent: queue.min_saving_percent,
                                 stop_if_larger: queue.stop_if_larger,
                                 prevent_sleep: self.settings.prevent_sleep,
+                                originals,
                                 ..Default::default()
                             },
                             after: PowerAction::Nothing,
@@ -1044,6 +1048,16 @@ impl FotogrammaApp {
         );
         self.session = Some(ConversionSession::new(plan, receiver, cancel));
         ctx.request_repaint();
+    }
+
+    /// Put a batch behind the running one. Its turn can be hours away: what it
+    /// may replace is the files chosen now.
+    fn wait_in_queue(&mut self, plan: ConversionPlan) {
+        if plan.replace_original {
+            let paths = plan.videos.iter().map(|video| video.path.clone());
+            plan.options.originals.read_ahead(paths.collect());
+        }
+        self.waiting.push(plan);
     }
 
     /// The batch that ran has finished: start the next waiting one. A stop
@@ -1827,6 +1841,13 @@ impl FotogrammaApp {
 }
 
 impl eframe::App for FotogrammaApp {
+    /// However the window was closed.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(check) = self.engine_check.take() {
+            check.stop();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.last_size = ctx
@@ -2305,7 +2326,7 @@ mod snapshot_tests {
             .build_eframe(|cc| {
                 let mut app = demo_app(cc);
                 app.engine = EngineStatus::Checking;
-                app.engine_check = Some(receiver);
+                app.engine_check = Some(EngineCheck::fake(receiver));
                 app
             });
         harness.run();
@@ -2328,11 +2349,27 @@ mod snapshot_tests {
             .build_eframe(|cc| {
                 let mut app = demo_app(cc);
                 app.engine = EngineStatus::Checking;
-                app.engine_check = Some(std::sync::mpsc::channel().1);
+                app.engine_check = Some(EngineCheck::fake(std::sync::mpsc::channel().1));
                 app
             });
         harness.run();
         harness.get_by_label("ffprobe non disponibile");
+    }
+
+    #[test]
+    fn leaving_stops_the_engine_check() {
+        let _lang = lang_guard();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 820.0))
+            .build_eframe(|cc| {
+                let mut app = demo_app(cc);
+                app.engine_check = Some(EngineCheck::fake(receiver));
+                app
+            });
+        eframe::App::on_exit(harness.state_mut(), None);
+        assert!(harness.state().engine_check.is_none());
+        assert!(sender.send(EngineStatus::Missing).is_err(), "nobody waits");
     }
 
     #[test]
@@ -3266,6 +3303,39 @@ mod small_snapshot_tests {
         }
         harness.run();
         harness.snapshot("conversion-background");
+    }
+
+    #[test]
+    fn a_waiting_batch_replaces_only_the_files_chosen_when_it_was_added() {
+        let _lang = lang_guard();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1050.0, 680.0))
+            .build_eframe(demo_app);
+        harness.run();
+        let app = harness.state_mut();
+        let file = std::env::temp_dir().join(format!("foto-waiting-{}", std::process::id()));
+        std::fs::write(&file, b"chosen").unwrap();
+        let chosen = fotogramma_core::verification::Fingerprint::of(&file).ok();
+        let mut video = app.videos[0].clone();
+        video.path = file.clone();
+        app.wait_in_queue(ConversionPlan {
+            videos: vec![video],
+            profile: fotogramma_core::conversion::profile("balanced").unwrap(),
+            destination_dir: PathBuf::new(),
+            container: "mkv".to_string(),
+            replace_original: true,
+            options: crate::worker::ConversionOptions::default(),
+            after: PowerAction::Nothing,
+        });
+        let originals = &app.waiting[0].options.originals;
+        let started = std::time::Instant::now();
+        while !originals.all_read() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::write(&file, b"others").unwrap();
+        assert_eq!(originals.of(&file), chosen);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

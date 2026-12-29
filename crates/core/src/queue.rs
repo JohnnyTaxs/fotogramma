@@ -5,8 +5,10 @@
 //! and removed when the queue ends or is stopped on purpose.
 
 use crate::conversion::ConversionProfile;
+use crate::identity::Fingerprint;
 use crate::scanner::VideoInfo;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +27,10 @@ pub struct PendingQueue {
     /// On by default, like the setting: queues of older versions lack it.
     #[serde(default = "default_true")]
     pub stop_if_larger: bool,
+    /// What each original held when the queue started, for a queue that
+    /// replaces them. Queues of older versions lack it.
+    #[serde(default)]
+    pub fingerprints: HashMap<PathBuf, Fingerprint>,
 }
 
 fn default_true() -> bool {
@@ -75,7 +81,18 @@ impl PendingQueue {
             replace_original,
             min_saving_percent,
             stop_if_larger,
+            fingerprints: HashMap::new(),
         }
+    }
+
+    /// Keep the fingerprints of the videos that are left.
+    pub fn with_fingerprints(mut self, all: &HashMap<PathBuf, Fingerprint>) -> Self {
+        let left = self.videos.iter().filter_map(|video| {
+            let found = all.get(&video.path)?;
+            Some((video.path.clone(), found.clone()))
+        });
+        self.fingerprints = left.collect();
+        self
     }
 
     /// A missing, unreadable, outdated or empty file means no queue.
@@ -171,6 +188,35 @@ mod tests {
 
         PendingQueue::remove(&file);
         assert!(PendingQueue::load(&file).is_none());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn fingerprints_are_kept_for_what_is_left_and_missing_in_old_queues() {
+        let directory = scratch("fingerprints");
+        let (one, two) = (directory.join("a.mkv"), directory.join("b.mkv"));
+        fs::write(&one, b"x").unwrap();
+        fs::write(&two, b"y").unwrap();
+        let of = |path: &PathBuf| (path.clone(), Fingerprint::of(path).unwrap());
+        let queue = PendingQueue::new(
+            vec![video(&two)],
+            profile("fast").unwrap(),
+            PathBuf::new(),
+            "mkv".into(),
+            true,
+            0,
+            true,
+        )
+        .with_fingerprints(&HashMap::from([of(&one), of(&two)]));
+        let file = directory.join("queue.json");
+        queue.save(&file).unwrap();
+        let loaded = PendingQueue::load(&file).unwrap();
+        assert_eq!(loaded.fingerprints, HashMap::from([of(&two)]));
+
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("fingerprints");
+        fs::write(&file, old.to_string()).unwrap();
+        assert!(PendingQueue::load(&file).unwrap().fingerprints.is_empty());
         let _ = fs::remove_dir_all(&directory);
     }
 
