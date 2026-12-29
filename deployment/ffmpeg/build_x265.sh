@@ -70,7 +70,48 @@ if ! grep -qF "$FIXED" "$LOOKAHEAD"; then
   }
 fi
 
+# The same assembly also reads past the end of the rows of costs, which are as
+# long as the video has blocks: there the plain C function does the work. It
+# loses nothing on so few of them. 8 blocks are 128 pixels, on the safe side.
+# The function is private to its file, so a second one makes it known outside.
+COSTS="$SRC/source/common/pixel.cpp"
+ARGUMENTS='int* dst, const uint16_t* propagateIn, const int32_t* intraCosts, const uint16_t* interCosts, const int32_t* invQscales, const double* fpsFactor, int len'
+PLAIN="void plainPropagateCost($ARGUMENTS)"
+CHOICE='(m_8x8Width < 8 ? plainPropagateCost : primitives.propagateCost)(m_scratch, propagateCost,'
+if ! grep -qF "$PLAIN" "$COSTS"; then
+  awk -v plain="$PLAIN" '
+    { print }
+    /^namespace X265_NS \{$/ {
+      print plain
+      print "{ estimateCUPropagateCost(dst, propagateIn, intraCosts, interCosts, invQscales, fpsFactor, len); }"
+    }
+  ' "$COSTS" > "$COSTS.fixed"
+  mv "$COSTS.fixed" "$COSTS"
+fi
+if ! grep -qF "$PLAIN" "$LOOKAHEAD"; then
+  awk -v plain="$PLAIN" -v choice="$CHOICE" '
+    /^using namespace X265_NS;$/ { print "namespace X265_NS { " plain "; }" }
+    {
+      call = "primitives.propagateCost(m_scratch, propagateCost,"
+      at = index($0, call)
+      if (at) $0 = substr($0, 1, at - 1) choice substr($0, at + length(call))
+      print
+    }
+  ' "$LOOKAHEAD" > "$LOOKAHEAD.fixed"
+  mv "$LOOKAHEAD.fixed" "$LOOKAHEAD"
+fi
+# One function, one declaration, both calls, and no call left as it was.
+if [ "$(grep -cF "$PLAIN" "$COSTS")" != 1 ] ||
+  [ "$(grep -cF "$PLAIN;" "$LOOKAHEAD")" != 1 ] ||
+  [ "$(grep -cF "$CHOICE" "$LOOKAHEAD")" != 2 ] ||
+  grep -qF ' primitives.propagateCost(' "$LOOKAHEAD"; then
+  echo "The propagateCost fix no longer applies to x265 $VERSION: check whether it is still needed" >&2
+  exit 1
+fi
+
 rm -rf "$BUILD"
+# Until the end of this script the library there counts as not built.
+rm -f "$PREFIX/fotogramma-patches"
 mkdir -p "$BUILD/8bit"
 
 # 10-bit objects: no public API, no shared library, no CLI.
@@ -95,6 +136,7 @@ cmake -S "$SRC/source" -B "$BUILD/8bit" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX"
 cmake --build "$BUILD/8bit" --parallel "$JOBS"
 cmake --install "$BUILD/8bit"
+echo "$X265_VERSION-$X265_PATCHES" > "$PREFIX/fotogramma-patches"
 
 echo "Slim x265 installed in $PREFIX"
 find "$PREFIX" -maxdepth 2 -name "*x265*" -exec ls -lh {} +

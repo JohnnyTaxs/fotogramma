@@ -25,7 +25,7 @@ use crate::platform::{self, PowerAction};
 use crate::settings::{Settings, KNOWN_CODECS};
 use crate::table::{self, FilterCategory, SortState, TableAction};
 use crate::theme;
-use crate::worker::{self, CheckMessage, EngineStatus, ScanMessage};
+use crate::worker::{self, CheckMessage, EngineCheck, EngineStatus, ScanMessage};
 use fotogramma_core::i18n::{set_lang, tr_str, Lang};
 use fotogramma_core::queue::{PendingQueue, QueueLock};
 use fotogramma_core::update::{self, InstallTarget};
@@ -86,7 +86,7 @@ pub struct FotogrammaApp {
     status: Option<(String, Instant)>,
     engine: EngineStatus,
     /// The answer about ffprobe, asked on a thread of its own.
-    engine_check: Option<Receiver<EngineStatus>>,
+    engine_check: Option<EngineCheck>,
     folder_error: Option<String>,
     conversion_dialog: Option<ConversionDialog>,
     session: Option<ConversionSession>,
@@ -279,10 +279,10 @@ impl FotogrammaApp {
     }
 
     fn poll_engine(&mut self) {
-        let Some(receiver) = &self.engine_check else {
+        let Some(check) = &self.engine_check else {
             return;
         };
-        self.engine = match receiver.try_recv() {
+        self.engine = match check.receiver.try_recv() {
             Ok(status) => status,
             Err(TryRecvError::Empty) => return,
             // The thread ended without an answer.
@@ -846,6 +846,7 @@ impl FotogrammaApp {
                                 min_saving_percent: queue.min_saving_percent,
                                 stop_if_larger: queue.stop_if_larger,
                                 prevent_sleep: self.settings.prevent_sleep,
+                                fingerprints: Some(queue.fingerprints),
                                 ..Default::default()
                             },
                             after: PowerAction::Nothing,
@@ -1827,6 +1828,13 @@ impl FotogrammaApp {
 }
 
 impl eframe::App for FotogrammaApp {
+    /// However the window was closed.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(check) = self.engine_check.take() {
+            check.stop();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.last_size = ctx
@@ -2305,7 +2313,7 @@ mod snapshot_tests {
             .build_eframe(|cc| {
                 let mut app = demo_app(cc);
                 app.engine = EngineStatus::Checking;
-                app.engine_check = Some(receiver);
+                app.engine_check = Some(EngineCheck::fake(receiver));
                 app
             });
         harness.run();
@@ -2328,11 +2336,27 @@ mod snapshot_tests {
             .build_eframe(|cc| {
                 let mut app = demo_app(cc);
                 app.engine = EngineStatus::Checking;
-                app.engine_check = Some(std::sync::mpsc::channel().1);
+                app.engine_check = Some(EngineCheck::fake(std::sync::mpsc::channel().1));
                 app
             });
         harness.run();
         harness.get_by_label("ffprobe non disponibile");
+    }
+
+    #[test]
+    fn leaving_stops_the_engine_check() {
+        let _lang = lang_guard();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 820.0))
+            .build_eframe(|cc| {
+                let mut app = demo_app(cc);
+                app.engine_check = Some(EngineCheck::fake(receiver));
+                app
+            });
+        eframe::App::on_exit(harness.state_mut(), None);
+        assert!(harness.state().engine_check.is_none());
+        assert!(sender.send(EngineStatus::Missing).is_err(), "nobody waits");
     }
 
     #[test]

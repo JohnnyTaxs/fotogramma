@@ -4,8 +4,8 @@
 use eframe::egui;
 use fotogramma_core::cache::ScanCache;
 use fotogramma_core::conversion::{
-    allocate_output_path, allocate_partial_path, build_ffmpeg_args, existing_output, finish_output,
-    output_dir_for, profile_for_video, ConversionProfile,
+    allocate_output_path, allocate_partial_path, build_ffmpeg_args, finish_output, output_dir_for,
+    profile_for_video, ConversionProfile, EarlierResults,
 };
 use fotogramma_core::formatting::SpaceChange;
 use fotogramma_core::i18n::tr_str;
@@ -18,9 +18,10 @@ use fotogramma_core::scanner::{
 use fotogramma_core::streams::{container_for, cover_args, read_streams, StreamInfo, StreamPlan};
 use fotogramma_core::update::{self, InstallTarget, Release};
 use fotogramma_core::verification::{
-    check_replaceable, copy_date, read_log, replace_verified_output, source_errors,
-    validate_conversion_output, Expected, FileStamp,
+    check_replaceable, copy_date, is_source_error, read_log, replace_verified_output,
+    validate_conversion_output, Expected, FileStamp, Fingerprint, Log, MoveError,
 };
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,13 +204,15 @@ fn probe_and_send(
         // A cache that cannot be written only costs speed next time.
         let _ = cache.save(file);
     }
+    let mut earlier = EarlierResults::default();
     let already_converted = outcome
         .videos
         .iter()
         .filter(|video| video.category == fotogramma_core::scanner::Category::Convert)
         .filter_map(|video| {
             let folder = output_dir_for(&video.path, std::path::Path::new(&options.output_dir));
-            existing_output(&video.path, &folder).map(|output| (video.path.clone(), output))
+            let found = earlier.find(&video.path, &folder);
+            found.map(|output| (video.path.clone(), output))
         })
         .collect();
 
@@ -237,6 +240,9 @@ pub struct ConversionOptions {
     pub queue_file: Option<PathBuf>,
     /// While set, no new file starts (the one in progress finishes).
     pub pause: Arc<AtomicBool>,
+    /// For a resumed queue, what its originals held when it first started: a
+    /// file that is not here cannot be replaced. `None` for a new one.
+    pub fingerprints: Option<HashMap<PathBuf, Fingerprint>>,
 }
 
 #[derive(Clone, Debug)]
@@ -365,6 +371,17 @@ fn run_conversion(
     let ffprobe = ffprobe_path()?;
     // Held until the queue ends, on this thread (Windows ties it to the thread).
     let _awake = crate::platform::SleepGuard::acquire(options.prevent_sleep);
+    // Size and date do not tell every file from another one put in its place
+    // while the queue goes on. A copy leaves the original alone: no need.
+    let fingerprints = match (&options.fingerprints, replace_original) {
+        (Some(saved), _) => saved.clone(),
+        (None, true) => videos
+            .iter()
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
+            .filter_map(|video| Some((video.path.clone(), Fingerprint::of(&video.path).ok()?)))
+            .collect(),
+        (None, false) => HashMap::new(),
+    };
     let queue_file = options.queue_file.clone();
     let save_queue = |remaining: &[VideoInfo]| {
         if let Some(file) = &queue_file {
@@ -379,7 +396,8 @@ fn run_conversion(
                     replace_original,
                     options.min_saving_percent,
                     options.stop_if_larger,
-                );
+                )
+                .with_fingerprints(&fingerprints);
                 let _ = queue.save(file);
             }
         }
@@ -419,6 +437,7 @@ fn run_conversion(
             ffprobe: &ffprobe,
             video,
             before,
+            content: fingerprints.get(&video.path),
             profile: profile_for_video(&profile, video.hdr),
             destination_dir: &destination_dir,
             container: &container,
@@ -464,6 +483,17 @@ fn join_notes(notes: impl IntoIterator<Item = String>) -> String {
 /// An output still being written. It is deleted when it goes out of scope:
 /// a conversion that fails, whatever the reason, leaves nothing behind.
 struct PartialOutput(PathBuf);
+
+impl PartialOutput {
+    /// It could not take its place. When it cannot be told where the files
+    /// are, this one stays as well.
+    fn failed(&mut self, error: MoveError) -> Stop {
+        if matches!(error, MoveError::Unclear(_)) {
+            self.0 = PathBuf::new();
+        }
+        Stop::Failed(error.to_string())
+    }
+}
 
 impl Drop for PartialOutput {
     fn drop(&mut self) {
@@ -520,7 +550,7 @@ struct Encoded {
     frames: Option<u64>,
     dropped: u64,
     /// What FFmpeg said about the original while reading it.
-    source_errors: Vec<String>,
+    log: Log,
 }
 
 /// One file of the queue.
@@ -530,6 +560,8 @@ struct Job<'a> {
     video: &'a VideoInfo,
     /// The original before anything read it.
     before: Option<FileStamp>,
+    /// What it held when the queue started; only for a replacement.
+    content: Option<&'a Fingerprint>,
     profile: ConversionProfile,
     /// Empty: a folder next to each original.
     destination_dir: &'a std::path::Path,
@@ -574,7 +606,8 @@ impl Job<'_> {
             self.video.size.is_none_or(|size| size == now.size)
                 && (self.video.modified.is_none() || self.video.modified == now.modified)
         });
-        if !same || (self.replace_original && !known) {
+        let recognised = known && self.content.is_some_and(|content| content.is_at(source));
+        if !same || (self.replace_original && !recognised) {
             return Err(Stop::Failed(
                 tr_str(
                     "Il file è cambiato dopo l’analisi, o non si può dire: analizza di nuovo la libreria",
@@ -624,7 +657,7 @@ impl Job<'_> {
             destination: announced,
         });
 
-        let partial = PartialOutput(allocate_partial_path(source, &folder, container));
+        let mut partial = PartialOutput(allocate_partial_path(source, &folder, container));
         let encoded = self.encode(&plan, &partial.0, original_size)?;
         let new_size = file_size(&partial.0);
         self.check_saving(original_size, new_size)?;
@@ -645,10 +678,10 @@ impl Job<'_> {
             skipped: false,
         };
 
-        if let Some(first) = encoded.source_errors.first() {
+        if let Some(first) = &encoded.log.first_error {
             // The part that could not be read is missing from the new file
             // too. It is for the user to judge, with both files at hand.
-            let count = encoded.source_errors.len();
+            let count = encoded.log.errors;
             notes.push(if self.replace_original {
                 fotogramma_core::tr!(
                     "l’originale ha errori di lettura ({count}): non sostituito, il nuovo file è accanto. {first}",
@@ -662,11 +695,9 @@ impl Job<'_> {
             });
         } else if self.replace_original {
             self.verify(&streams, &plan, &encoded, &partial.0)?;
-            let (replaced, message) =
-                replace_verified_output(source, &partial.0, before, self.ffprobe);
-            if !replaced {
-                return Err(Stop::Failed(message));
-            }
+            let replaced =
+                replace_verified_output(source, &partial.0, before, self.content, self.ffprobe);
+            let message = replaced.map_err(|error| partial.failed(error))?;
             result.verified = true;
             result.replaced = true;
             result.message = join_notes(std::iter::once(message).chain(notes));
@@ -674,7 +705,8 @@ impl Job<'_> {
         }
 
         copy_date(source, &partial.0);
-        result.destination = finish_output(&partial.0, source, &folder, container)?;
+        let finished = finish_output(&partial.0, source, &folder, container);
+        result.destination = finished.map_err(|error| partial.failed(error))?;
         result.message = join_notes(notes);
         Ok(result)
     }
@@ -741,7 +773,7 @@ impl Job<'_> {
                 }
             }
         });
-        let error_reader = thread::spawn(move || read_log(stderr));
+        let error_reader = thread::spawn(move || read_log(stderr, is_source_error));
 
         let mut frames = None;
         let mut dropped = 0;
@@ -801,17 +833,14 @@ impl Job<'_> {
         }
         let status = status.map_err(|error| error.to_string())?;
         if !status.success() {
-            let last: Vec<_> = log.iter().filter(|line| !line.trim().is_empty()).collect();
-            let last = &last[last.len().saturating_sub(8)..];
-            return Err(Stop::Failed(if last.is_empty() {
+            return Err(Stop::Failed(if log.tail.is_empty() {
                 fotogramma_core::tr!(
                     "ffmpeg è terminato con codice {}",
                     "ffmpeg exited with code {}",
                     status.code().unwrap_or(-1)
                 )
             } else {
-                let lines: Vec<&str> = last.iter().map(|line| line.as_str()).collect();
-                lines.join("\n")
+                log.tail.join("\n")
             }));
         }
         if file_size(output).unwrap_or(0) == 0 {
@@ -822,7 +851,7 @@ impl Job<'_> {
         Ok(Encoded {
             frames,
             dropped,
-            source_errors: source_errors(&log),
+            log,
         })
     }
 
@@ -953,12 +982,12 @@ pub enum EngineStatus {
 }
 
 impl EngineStatus {
-    fn read() -> Self {
-        let Ok(path) = ffprobe_path() else {
+    fn read(ffprobe: Result<PathBuf, String>, cancel: &AtomicBool) -> Self {
+        let Ok(path) = ffprobe else {
             return Self::Missing;
         };
         // "ffprobe version 8.0 Copyright ..."
-        ffprobe_version(&path)
+        ffprobe_version(&path, Some(cancel))
             .and_then(|line| line.split_whitespace().nth(2).map(str::to_string))
             .map_or(Self::Unavailable, Self::Ready)
     }
@@ -976,15 +1005,46 @@ impl EngineStatus {
     }
 }
 
+/// The question to ffprobe while its answer is awaited.
+pub struct EngineCheck {
+    pub receiver: Receiver<EngineStatus>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl EngineCheck {
+    #[cfg(test)]
+    pub fn fake(receiver: Receiver<EngineStatus>) -> Self {
+        let cancel = Arc::default();
+        Self { receiver, cancel }
+    }
+
+    /// Kill ffprobe: the application is closing. The thread needs a moment to
+    /// do it, and the process must not end before; a stuck one is not waited
+    /// for longer than anyone would notice.
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.receiver.recv_timeout(Duration::from_millis(300));
+    }
+}
+
 /// Ask ffprobe its version, off the GUI thread: a stuck disk must not hold
 /// the window while it opens.
-pub fn spawn_engine_check(ctx: egui::Context) -> Receiver<EngineStatus> {
+pub fn spawn_engine_check(ctx: egui::Context) -> EngineCheck {
+    engine_check(ffprobe_path, ctx)
+}
+
+fn engine_check(
+    ffprobe: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
+    ctx: egui::Context,
+) -> EngineCheck {
     let (sender, receiver) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stopped = cancel.clone();
     thread::spawn(move || {
-        let _ = sender.send(EngineStatus::read());
+        let _ = sender.send(EngineStatus::read(ffprobe(), &stopped));
         ctx.request_repaint();
     });
-    receiver
+    EngineCheck { receiver, cancel }
 }
 
 pub enum CheckMessage {
@@ -1222,12 +1282,129 @@ mod tests {
             return;
         }
         let status = spawn_engine_check(egui::Context::default())
+            .receiver
             .recv_timeout(Duration::from_secs(30))
             .unwrap();
         let EngineStatus::Ready(version) = status else {
             panic!("{status:?}");
         };
         assert!(!version.is_empty());
+    }
+
+    /// A tool that answers nothing for half a minute, and its process number.
+    #[cfg(unix)]
+    fn stuck_tool(directory: &std::path::Path) -> (PathBuf, impl Fn() -> Option<u32>) {
+        use std::os::unix::fs::PermissionsExt;
+        let tool = directory.join("ffprobe");
+        let script = "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec sleep 30\n";
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pid = directory.join("pid");
+        (tool, move || {
+            std::fs::read_to_string(&pid).ok()?.trim().parse().ok()
+        })
+    }
+
+    /// Whether a process runs; one that was killed can wait to be collected.
+    #[cfg(unix)]
+    fn is_running(pid: u32) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_kills_an_engine_check_that_has_no_answer_yet() {
+        let directory = scratch("engine-stop");
+        let (tool, pid) = stuck_tool(&directory);
+        let check = engine_check(move || Ok(tool), egui::Context::default());
+        let started = std::time::Instant::now();
+        let pid = loop {
+            if let Some(pid) = pid() {
+                break pid;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(is_running(pid));
+        let closing = std::time::Instant::now();
+        check.stop();
+        assert!(closing.elapsed() < Duration::from_millis(400));
+        assert!(!is_running(pid), "ffprobe outlives the application");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// The queue waits, and another film with the same name, size and date
+    /// takes the place of the original.
+    fn swapped_while_waiting(replace: bool, resumed: Option<HashMap<PathBuf, Fingerprint>>) {
+        let Some((ffmpeg, ffprobe)) = tools() else {
+            return;
+        };
+        let directory = scratch(&format!("swapped-{replace}-{}", resumed.is_some()));
+        let source = clip(&ffmpeg, &directory, "a.mp4");
+        // An MP4 can end with a part that nobody reads.
+        let mut film = std::fs::read(&source).unwrap();
+        film.extend(b"\x00\x00\x00\x0cfreeAAAA");
+        std::fs::write(&source, &film).unwrap();
+        let date = std::fs::metadata(&source).unwrap().modified().unwrap();
+        let video = probe_video(&source, &directory, &ffprobe, None).unwrap();
+        let queue_file = directory.join("queue.json");
+        let pause = Arc::new(AtomicBool::new(true));
+        let is_resumed = resumed.is_some();
+        let receiver = spawn_conversion(
+            vec![video],
+            fotogramma_core::conversion::profile("fast").unwrap(),
+            directory.join("out"),
+            "mkv".to_string(),
+            replace,
+            ConversionOptions {
+                queue_file: Some(queue_file.clone()),
+                pause: pause.clone(),
+                fingerprints: resumed,
+                ..ConversionOptions::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+            egui::Context::default(),
+        );
+        let started = std::time::Instant::now();
+        while !queue_file.exists() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !is_resumed {
+            film.truncate(film.len() - 4);
+            film.extend(b"BBBB");
+            std::fs::write(&source, &film).unwrap();
+            let file = std::fs::File::options().write(true).open(&source);
+            file.unwrap().set_modified(date).unwrap();
+        }
+        pause.store(false, Ordering::Relaxed);
+        let mut results = Vec::new();
+        while let Ok(message) = receiver.recv_timeout(Duration::from_secs(60)) {
+            if let ConversionMessage::Completed(done) = message {
+                results = done;
+                break;
+            }
+        }
+        assert_eq!(results[0].success, !replace, "{}", results[0].message);
+        assert_eq!(std::fs::read(&source).unwrap(), film, "it stays as it is");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn another_film_with_the_same_size_and_date_is_not_replaced() {
+        swapped_while_waiting(true, None);
+    }
+
+    /// A queue saved by an older version converts, but replaces nothing.
+    #[test]
+    fn a_resumed_queue_without_fingerprints_replaces_nothing() {
+        swapped_while_waiting(true, Some(HashMap::new()));
+        swapped_while_waiting(false, Some(HashMap::new()));
     }
 
     /// The case that lost subtitles for good: a track compressed by mkvmerge
@@ -1254,12 +1431,22 @@ mod tests {
     /// FFmpeg ends well also when it could not read a part of the original.
     #[test]
     fn a_damaged_original_is_never_replaced() {
-        let Some((_, ffprobe)) = tools() else {
+        let Some((ffmpeg, ffprobe)) = tools() else {
             return;
         };
         let directory = scratch("replace-damaged");
         let source = directory.join("film.mp4");
-        let mut bytes = std::fs::read(core_fixture("mp4-extras.mp4")).unwrap();
+        // Without its second timecode track, which stops a replacement before
+        // anything is read.
+        let made = prepare_command(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(core_fixture("mp4-extras.mp4"))
+            .args(["-map", "0:v:0", "-map", "0:a", "-c", "copy"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut bytes = std::fs::read(&source).unwrap();
         let middle = bytes.len() / 2;
         for byte in &mut bytes[middle..middle + 2000] {
             *byte ^= 0x5a;

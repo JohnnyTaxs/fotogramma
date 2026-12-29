@@ -2,6 +2,7 @@
 
 use crate::scanner::{process_command, run_captured};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 fn executable_name(name: &str) -> String {
     if cfg!(windows) {
@@ -113,12 +114,13 @@ pub fn prepare_command(tool: &Path) -> std::process::Command {
     command
 }
 
-pub fn ffprobe_version(ffprobe: &Path) -> Option<String> {
+/// `cancel` kills ffprobe: it must not outlive the application.
+pub fn ffprobe_version(ffprobe: &Path, cancel: Option<&AtomicBool>) -> Option<String> {
     let mut command = prepare_command(ffprobe);
     command.arg("-version");
     // Asked while the window opens: it must not wait for a stuck disk.
     let limit = std::time::Duration::from_secs(10);
-    let output = run_captured(command, Some(limit), None).ok()?;
+    let output = run_captured(command, Some(limit), cancel).ok()?;
     let line = output.stdout.lines().next()?.trim().to_string();
     output.success.then_some(line)
 }

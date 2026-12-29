@@ -1,10 +1,13 @@
 //! Safe H.265 conversion profiles, output allocation and command generation.
 
 use crate::i18n::tr_str;
+use crate::identity::{link_or_move, name_too_long, name_too_long_error, MoveError, DISK};
 use crate::streams::StreamPlan;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioMode {
@@ -374,42 +377,94 @@ pub fn output_dir_for(source: &Path, configured: &Path) -> PathBuf {
     }
 }
 
-/// The file an earlier conversion made from `source`, if it is still in
-/// `output_dir`. The name is not enough: two shows can both have an `S01E01`,
-/// a folder can hold `film.mp4` and `film.mkv`, and the original can be a
-/// newer edition by now. The date has to match too: a converted file always
-/// gets the one of its original.
-pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
-    let modified = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
-    let source_time = modified(source);
-    // `film.mp4` and `film.mkv` with one date: whose result is it? Nobody can
-    // say, and calling an original converted when it is not is the worse error.
-    let twin = |extension: &&str| {
-        let other = source.with_extension(extension);
-        !extension_of(source).eq_ignore_ascii_case(extension)
-            && other.is_file()
-            && modified(&other) == source_time
-    };
-    if ["mkv", "mp4", "webm"].iter().any(twin) {
-        return None;
+/// Finds what earlier conversions made. It keeps the list of names of the
+/// folders it had to look into, so one is made for a whole scan: a folder is
+/// listed once, not once for every video in it.
+#[derive(Default)]
+pub struct EarlierResults {
+    folders: HashMap<PathBuf, Vec<OsString>>,
+}
+
+/// Whether two files can have one date. FAT keeps it in steps of two seconds.
+fn same_date(one: Option<SystemTime>, other: Option<SystemTime>) -> bool {
+    match (one, other) {
+        (Some(a), Some(b)) => a
+            .duration_since(b)
+            .or_else(|_| b.duration_since(a))
+            .is_ok_and(|gap| gap <= Duration::from_secs(2)),
+        _ => false,
     }
-    ["mkv", "mp4"].iter().find_map(|extension| {
-        (0..)
-            .map(|counter| output_name(source, output_dir, counter, extension))
-            .take_while(|candidate| candidate.is_file())
-            .find(|candidate| {
-                let filled = std::fs::metadata(candidate).is_ok_and(|data| data.len() > 0);
-                let same_date = || match (source_time, modified(candidate)) {
-                    // FAT keeps the time in steps of two seconds.
-                    (Some(a), Some(b)) => a
-                        .duration_since(b)
-                        .or_else(|_| b.duration_since(a))
-                        .is_ok_and(|gap| gap <= std::time::Duration::from_secs(2)),
-                    _ => false,
-                };
-                filled && same_date()
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+impl EarlierResults {
+    /// The file an earlier conversion made from `source`, if it is still in
+    /// `output_dir`. The name is not enough: two shows can both have an
+    /// `S01E01`, a folder can hold `film.mp4` and `film.mkv`, and the original
+    /// can be a newer edition by now. The date has to match too: a converted
+    /// file always gets the one of its original.
+    pub fn find(&mut self, source: &Path, output_dir: &Path) -> Option<PathBuf> {
+        let source_time = modified(source);
+        let result = ["mkv", "mp4"].iter().find_map(|extension| {
+            (0..)
+                .map(|counter| output_name(source, output_dir, counter, extension))
+                .take_while(|candidate| candidate.is_file())
+                .find(|candidate| {
+                    std::fs::metadata(candidate).is_ok_and(|data| data.len() > 0)
+                        && same_date(source_time, modified(candidate))
+                })
+        })?;
+        // `film.mp4` and `film.mkv` with one date: whose result is it? Nobody
+        // can say, and calling an original converted when it is not is the
+        // worse error.
+        let result_time = modified(&result);
+        let twin = self.siblings(source).iter().any(|other| {
+            let time = modified(other);
+            same_date(time, source_time) || same_date(time, result_time)
+        });
+        (!twin).then_some(result)
+    }
+
+    /// The other videos of the folder that would give their result the same
+    /// name: only the extension differs, or how it is written.
+    fn siblings(&mut self, source: &Path) -> Vec<PathBuf> {
+        let (Some(folder), Some(own)) = (source.parent(), source.file_name()) else {
+            return Vec::new();
+        };
+        let names = self.folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            entries.map(|entry| entry.file_name()).collect()
+        });
+        // An imported list can write the name in another way than the disk,
+        // where capitals do not count: that entry is the source too.
+        let listed = names.iter().any(|name| name == own);
+        let is_source =
+            |name: &OsStr| name == own || (!listed && lowercase(name) == lowercase(own));
+        let stem = |name: &OsStr| Path::new(name).file_stem().map(lowercase);
+        names
+            .iter()
+            .filter(|name| {
+                let extension = extension_of(Path::new(name));
+                crate::scanner::VIDEO_EXTENSIONS.contains(&extension.as_str())
+                    && stem(name) == stem(own)
+                    && !is_source(name)
             })
-    })
+            .map(|name| folder.join(name))
+            .filter(|path| path.is_file())
+            .collect()
+    }
+}
+
+fn lowercase(name: &OsStr) -> String {
+    name.to_string_lossy().to_lowercase()
+}
+
+/// [`EarlierResults::find`] for a single file.
+pub fn existing_output(source: &Path, output_dir: &Path) -> Option<PathBuf> {
+    EarlierResults::default().find(source, output_dir)
 }
 
 /// `name.h265.mkv`, then `name (1).h265.mkv` and so on. The name is kept as
@@ -435,10 +490,15 @@ pub fn allocate_output_path(
     if container != "mkv" && container != "mp4" {
         return Err(tr_str("Contenitore non supportato", "Unsupported container").to_string());
     }
-    Ok((0..)
+    let free = (0..)
         .map(|counter| output_name(source, destination_dir, counter, container))
         .find(|candidate| !taken(candidate))
-        .expect("a free name"))
+        .expect("a free name");
+    // Said before the conversion, not when hours of work get their name.
+    if name_too_long(&free) {
+        return Err(name_too_long_error(source));
+    }
+    Ok(free)
 }
 
 /// Whether a name is in use, also by a link that leads nowhere.
@@ -483,55 +543,30 @@ pub fn partial_name(source: &Path, folder: &Path, container: &str, id: &str) -> 
     folder.join(format!("{}{mark}{id}.{container}", start.trim_end()))
 }
 
-/// Give `from` the name `to` as well, and fail when something has it already:
-/// asking first and moving afterwards would leave a moment for another
-/// program. Where the disk has no links the file is moved, over an empty file
-/// that reserves the name. The first name is left when it could be linked.
-pub(crate) fn link_or_move(from: &Path, to: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(from, to) {
-        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {}
-        done => return done,
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)?;
-    let Err(error) = std::fs::rename(from, to) else {
-        return Ok(());
-    };
-    // A network share can do the move and lose the answer. Look at what is
-    // there, and delete nothing but the empty file made above.
-    let size = |path: &Path| path.symlink_metadata().map(|data| data.len());
-    match (size(from), size(to)) {
-        (Ok(_), Ok(0)) => {
-            let _ = std::fs::remove_file(to);
-            Err(error)
-        }
-        (Err(gone), Ok(1..)) if gone.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err(error),
-    }
-}
-
-/// Give a finished conversion its final name, without ever overwriting.
+/// Give a finished conversion its final name, without ever overwriting. After
+/// [`MoveError::Unclear`] `partial` must be kept.
 pub fn finish_output(
     partial: &Path,
     source: &Path,
     folder: &Path,
     container: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, MoveError> {
     let mut tries = 0;
     loop {
-        let destination = allocate_output_path(source, folder, container)?;
-        match link_or_move(partial, &destination) {
+        let destination =
+            allocate_output_path(source, folder, container).map_err(std::io::Error::other)?;
+        match link_or_move(&DISK, partial, &destination) {
             Ok(()) => {
                 let _ = std::fs::remove_file(partial);
                 return Ok(destination);
             }
             // Taken a moment ago: the next free name.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+            Err(MoveError::Failed(error))
+                if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 =>
+            {
                 tries += 1;
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -1014,6 +1049,52 @@ mod tests {
         write(&own.join("S01E01.h265.mkv"), b"video", 1_000_000);
         assert!(existing_output(&one, &own).is_some());
         assert_eq!(existing_output(&other, &own), None);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn two_films_with_nearly_one_date_do_not_share_a_result() {
+        let directory = std::env::temp_dir().join(format!("foto-twins-{}", std::process::id()));
+        let put = |name: &str, seconds: u64| {
+            let path = directory.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            path
+        };
+        for (one, other) in [("film.mp4", "film.mkv"), ("film.MP4", "film.Mkv")] {
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let one = put(one, 1_000_000);
+            let result = put("film.h265.mkv", 1_000_000);
+            assert_eq!(existing_output(&one, &directory), Some(result.clone()));
+            // As an imported list may write it, where capitals do not count.
+            let shouted = directory.join("FILM.MP4");
+            if shouted.is_file() {
+                assert!(existing_output(&shouted, &directory).is_some());
+            }
+            let other = put(other, 1_000_001);
+            assert_eq!(existing_output(&one, &directory), None);
+            assert_eq!(existing_output(&other, &directory), None);
+            put(other.file_name().unwrap().to_str().unwrap(), 1_000_009);
+            assert_eq!(existing_output(&one, &directory), Some(result));
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_name_without_room_for_the_ending_is_refused_beforehand() {
+        let directory = std::env::temp_dir().join(format!("foto-long-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let allocate = |length: usize| {
+            let source = directory.join("n".repeat(length) + ".mkv");
+            std::fs::write(&source, b"x").unwrap();
+            allocate_output_path(&source, &directory, "mkv")
+        };
+        assert!(allocate(246).is_ok());
+        let error = allocate(250).unwrap_err();
+        assert!(error.contains("troppo lungo"), "{error}");
         let _ = std::fs::remove_dir_all(&directory);
     }
 

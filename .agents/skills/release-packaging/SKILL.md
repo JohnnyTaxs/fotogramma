@@ -11,7 +11,7 @@ The invariants in `AGENTS.md` still apply (onedir, size budget, verified updates
 
 Windows builds use `deployment/ffmpeg/build_minimal_windows.sh` inside MSYS2 UCRT64. Never substitute the full Homebrew/community FFmpeg archive: it breaks the size budget.
 
-Every system builds x265 with `deployment/ffmpeg/build_x265.sh` (8-bit + 10-bit only). Versions and SHA-256 of both sources are only in `deployment/ffmpeg/versions.sh`: check the signature or digest before writing a new hash. zlib must stay on (compressed MKV subtitles). `build_x265.sh` changes one line of x265 (`m_scratch`, too small for videos narrower than 64 pixels on x86: it crashed): look at it again with every new x265.
+Every system builds x265 with `deployment/ffmpeg/build_x265.sh` (8-bit + 10-bit only). Versions and SHA-256 of both sources are only in `deployment/ffmpeg/versions.sh`: check the signature or digest before writing a new hash. zlib must stay on (compressed MKV subtitles). `build_x265.sh` changes x265 in two places, for videos narrower than 64 pixels on x86: `m_scratch` was too small (it crashed), and the assembly of `propagateCost` read past the end of its rows (below 8 blocks the C function does it now). Look at both again with every new x265, and raise `X265_PATCHES` in `versions.sh` with every change to them: a local build with other patches is then made again.
 
 ## Build and assets
 

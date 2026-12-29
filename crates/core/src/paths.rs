@@ -27,17 +27,22 @@ pub fn scan_cache_file() -> Option<PathBuf> {
     config_dir().map(|directory| directory.join("scan-cache.json"))
 }
 
+/// A number nobody can guess.
+pub(crate) fn random_number() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    // The standard library seeds this from the system's random source.
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
 /// A folder for temporary files that nobody else can guess, open or have made
 /// before; it goes away with everything in it when it is dropped.
 pub struct PrivateDir(PathBuf);
 
 impl PrivateDir {
     pub fn new(purpose: &str) -> std::io::Result<Self> {
-        use std::hash::{BuildHasher, Hasher};
-        // The standard library seeds this from the system's random source.
-        let random = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
+        let random = random_number();
         let path = std::env::temp_dir().join(format!("fotogramma-{purpose}-{random:016x}"));
         #[allow(unused_mut)]
         let mut builder = std::fs::DirBuilder::new();

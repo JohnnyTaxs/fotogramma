@@ -339,7 +339,8 @@ impl StreamPlan {
             }
         }
         // FFmpeg writes one timecode again, that of the main video, and only
-        // where it starts: a track that jumps on the way has more samples.
+        // where it starts: a track that jumps on the way has more samples, and
+        // a second track is lost even when it says the same.
         let jumps = |stream: &StreamInfo| stream.tag == "tmcd" && stream.samples != Some(1);
         let mut timecodes: Vec<Vec<u32>> = streams
             .iter()
@@ -349,7 +350,8 @@ impl StreamPlan {
             .collect();
         timecodes.sort();
         timecodes.dedup();
-        if timecodes.len() > 1 || streams.iter().any(jumps) {
+        let tracks = streams.iter().filter(|s| s.tag == "tmcd").count();
+        if tracks > 1 || timecodes.len() > 1 || streams.iter().any(jumps) {
             plan.lost
                 .push(tr_str("parte del timecode", "part of the timecode").to_string());
         }
@@ -534,6 +536,14 @@ mod tests {
         let jumping = json.replace(r#""nb_frames":"1""#, r#""nb_frames":"2""#);
         let plan = StreamPlan::new(&parse_streams(&jumping).unwrap(), "mp4", "yuv420p10le");
         assert_eq!(plan.lost.len(), 1);
+        // Two tracks that say the same: FFmpeg writes one.
+        let track = r#"{"index":3,"codec_type":"data","codec_tag_string":"tmcd","nb_frames":"1","tags":{"timecode":"01:00:00:00"}}"#;
+        let with = |tracks: &str| {
+            let json = format!(r#"{{"streams":[{{"index":0,"codec_type":"video"}},{tracks}]}}"#);
+            StreamPlan::new(&parse_streams(&json).unwrap(), "mp4", "yuv420p").lost
+        };
+        assert!(with(track).is_empty());
+        assert_eq!(with(&format!("{track},{track}")).len(), 1);
     }
 
     #[test]

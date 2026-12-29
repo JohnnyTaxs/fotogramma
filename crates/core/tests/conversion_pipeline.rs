@@ -13,7 +13,8 @@ use fotogramma_core::media_tools::{ffmpeg_path, ffprobe_path, prepare_command};
 use fotogramma_core::scanner::{probe_video, Category};
 use fotogramma_core::streams::{cover_args, read_streams, StreamInfo, StreamKind, StreamPlan};
 use fotogramma_core::verification::{
-    replace_verified_output, source_errors, validate_conversion_output, Expected, FileStamp,
+    is_source_error, replace_verified_output, validate_conversion_output, Expected, FileStamp,
+    Fingerprint,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -205,6 +206,10 @@ fn convert(source: &Path, destination: &Path) -> Converted {
     convert_with(source, destination, profile("fast").unwrap())
 }
 
+fn source_errors(log: &[String]) -> Vec<&String> {
+    log.iter().filter(|line| is_source_error(line)).collect()
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -311,6 +316,7 @@ fn replaces_the_original_only_after_full_verification() {
     let directory = temp_dir("replace");
     let (source, _) = make_source(&ffmpeg, &directory);
     let before = FileStamp::of(&source);
+    let content = Fingerprint::of(&source).ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -321,8 +327,8 @@ fn replaces_the_original_only_after_full_verification() {
     convert(&source, &partial)
         .check(&partial)
         .expect("validation");
-    let (replaced, message) = replace_verified_output(&source, &partial, before, &ffprobe);
-    assert!(replaced, "replacement failed: {message}");
+    let replaced = replace_verified_output(&source, &partial, before, content.as_ref(), &ffprobe);
+    assert!(replaced.is_ok(), "replacement failed: {replaced:?}");
     assert!(!partial.exists(), "the partial file must be gone");
     let backup = directory.join("original.mp4.fotogramma-backup");
     assert!(!backup.exists(), "the backup must be removed after success");
@@ -415,7 +421,9 @@ fn an_mp4_with_subtitles_chapters_timecode_and_cover_goes_into_both_containers()
         let output = directory.join(format!("out.{container}"));
         let converted = convert(&source, &output);
         converted.check(&output).expect(container);
-        assert!(converted.plan.lost.is_empty());
+        // The fixture has two timecode tracks (FFmpeg gave the cover one too),
+        // and only the one of the video is written again.
+        assert_eq!(converted.plan.lost, ["parte del timecode"]);
         let codecs: Vec<String> = kinds(&output)
             .into_iter()
             .filter(|(kind, _)| *kind != StreamKind::Rebuilt)
@@ -485,6 +493,57 @@ fn damage_is_seen_in_the_source_and_in_the_result() {
     assert!(
         !source_errors(&converted.log).is_empty(),
         "the damage is told"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The place, length and name of every part of an MP4 between two places.
+fn mp4_parts(bytes: &[u8], mut at: usize, end: usize) -> Vec<(usize, usize, [u8; 4])> {
+    let mut parts = Vec::new();
+    while at + 8 <= end {
+        let length = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert!(length >= 8, "a small file has no other lengths");
+        parts.push((at, length, bytes[at + 4..at + 8].try_into().unwrap()));
+        at += length;
+    }
+    parts
+}
+
+/// FFmpeg writes one timecode track again: the second one is lost, also when
+/// it says the same as the first.
+#[test]
+fn a_second_timecode_track_is_a_loss() {
+    let (ffmpeg, ffprobe) = need_tools!();
+    let directory = temp_dir("two-timecodes");
+    let (video, _) = make_source(&ffmpeg, &directory);
+    let source = directory.join("two.mp4");
+    let mut command = prepare_command(&ffmpeg);
+    command.args(["-v", "error", "-i"]).arg(&video);
+    command.args(["-map", "0:v", "-map", "0:v", "-c", "copy"]);
+    command.args(["-timecode", "01:00:00:00"]).arg(&source);
+    run(&mut command, "two videos, each with its timecode");
+    // Take the second video out, and leave its timecode.
+    let mut bytes = std::fs::read(&source).unwrap();
+    let parts = mp4_parts(&bytes, 0, bytes.len());
+    let (moov, length, _) = *parts.iter().find(|part| part.2 == *b"moov").unwrap();
+    let tracks = mp4_parts(&bytes, moov + 8, moov + length);
+    let second = tracks.iter().filter(|part| part.2 == *b"trak").nth(1);
+    let at = second.unwrap().0;
+    bytes[at + 4..at + 8].copy_from_slice(b"free");
+    std::fs::write(&source, bytes).unwrap();
+
+    let timecodes = |path: &Path| {
+        let streams = read_streams(path, &ffprobe, None).unwrap();
+        streams.iter().filter(|stream| stream.tag == "tmcd").count()
+    };
+    assert_eq!(timecodes(&source), 2);
+    let output = directory.join("out.mp4");
+    let converted = convert(&source, &output);
+    assert_eq!(timecodes(&output), 1);
+    assert_eq!(
+        converted.plan.lost.len(),
+        1,
+        "it is told, and stops a replacement"
     );
     let _ = std::fs::remove_dir_all(&directory);
 }

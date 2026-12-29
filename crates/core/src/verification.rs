@@ -1,7 +1,11 @@
 //! Full validation and atomic replacement for verified H.265 outputs.
 
-use crate::conversion::{can_replace, link_or_move, AudioMode};
+use crate::conversion::{can_replace, AudioMode};
 use crate::i18n::tr_str;
+use crate::identity::{
+    is_gone, link_or_move, name_too_long, name_too_long_error, unclear, Disk, DISK,
+};
+pub use crate::identity::{FileStamp, Fingerprint, MoveError};
 use crate::media_tools::prepare_command;
 use crate::scanner::{probe_video, run_captured, RunError, VideoInfo, BACKUP_SUFFIX};
 use crate::streams::{
@@ -14,24 +18,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime};
-
-/// Size and date of a file, to notice that it changed meanwhile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp {
-    pub size: u64,
-    pub modified: Option<SystemTime>,
-}
-
-impl FileStamp {
-    pub fn of(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
-        Some(Self {
-            size: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
-}
+use std::time::Duration;
 
 /// What the conversion was asked to do, so the result can be held against it.
 pub struct Expected<'a> {
@@ -44,11 +31,11 @@ pub struct Expected<'a> {
     pub dropped: u64,
 }
 
-/// The lines of FFmpeg's log that speak of the file being read. FFmpeg ends
+/// Whether a line of FFmpeg's log speaks of the file being read. FFmpeg ends
 /// with success even when it could not decode part of a file, so its messages
 /// have to be read. What the writing side says is left out: the result is
 /// checked on its own.
-pub fn source_errors(log: &[String]) -> Vec<String> {
+pub fn is_source_error(line: &str) -> bool {
     const WRITER: [&str; 6] = [
         "[mp4 @",
         "[matroska @",
@@ -57,13 +44,10 @@ pub fn source_errors(log: &[String]) -> Vec<String> {
         "[libx265 @",
         "x265 [",
     ];
-    log.iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .filter(|line| !WRITER.iter().any(|prefix| line.starts_with(prefix)))
-        .filter(|line| !line.starts_with("Last message repeated"))
-        .map(str::to_string)
-        .collect()
+    let line = line.trim();
+    !line.is_empty()
+        && !WRITER.iter().any(|prefix| line.starts_with(prefix))
+        && !line.starts_with("Last message repeated")
 }
 
 fn failed(details: &str) -> String {
@@ -362,7 +346,8 @@ fn decode_everything(
         .args(["-v", "error", "-xerror", "-nostats"])
         .args(["-progress", "pipe:1", "-i"])
         .arg(output);
-    if let Some(video) = main_video(streams) {
+    let video = main_video(streams);
+    if let Some(video) = video {
         command.args(["-map", &format!("0:{}", video.index)]);
     }
     for stream in of_kind(streams, StreamKind::Audio) {
@@ -389,7 +374,9 @@ fn decode_everything(
             }
         }
     });
-    let error_reader = thread::spawn(move || read_log(stderr));
+    let has_video = video.is_some();
+    let error_reader =
+        thread::spawn(move || read_log(stderr, |line| !(has_video && same_time_twice(line))));
     let mut frames = None;
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -417,10 +404,7 @@ fn decode_everything(
     let _ = reader.join();
     let log = error_reader.join().unwrap_or_default();
     let status = status.map_err(|error| failed(&error.to_string()))?;
-    let first = log
-        .iter()
-        .find(|line| !line.trim().is_empty() && !same_time_twice(line));
-    match (status.success(), first) {
+    match (status.success(), log.first_error) {
         (true, None) => Ok(frames),
         (_, Some(line)) => Err(failed(line.trim())),
         (false, None) => Err(failed(tr_str("errore sconosciuto", "unknown error"))),
@@ -429,22 +413,58 @@ fn decode_everything(
 
 /// Two frames with one time, as some originals have, are a complaint of the
 /// `null` output of the check, not of the decoder. The frames are counted.
+/// Only that very message, about the video (the first stream the check maps)
+/// and with twice the same time: one that goes back is an error.
 fn same_time_twice(line: &str) -> bool {
-    line.starts_with("[null @") && line.contains("non monotonically increasing dts")
+    const MESSAGE: &str =
+        "Application provided invalid, non monotonically increasing dts to muxer in stream 0: ";
+    let times = line
+        .strip_prefix("[null @ ")
+        .and_then(|rest| rest.split_once("] "))
+        .filter(|(address, _)| {
+            let digits = address.strip_prefix("0x").unwrap_or(address);
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .and_then(|(_, message)| message.strip_prefix(MESSAGE))
+        .and_then(|times| times.split_once(" >= "));
+    times.is_some_and(|(last, next)| {
+        matches!((last.parse::<i64>(), next.parse::<i64>()), (Ok(a), Ok(b)) if a == b)
+    })
 }
 
-/// Everything a process writes to its log, up to a limit: a badly damaged
-/// file can give one line for every frame. The pipe is always read to its
-/// end, or the process would block. File names in it may not be UTF-8.
-pub fn read_log(pipe: impl std::io::Read) -> Vec<String> {
-    const LIMIT: usize = 500;
-    let mut lines = Vec::new();
+/// What is worth keeping of a process's log.
+#[derive(Debug, Default)]
+pub struct Log {
+    /// The first line that is an error, and how many there are.
+    pub first_error: Option<String>,
+    pub errors: usize,
+    /// The last lines that are not empty, whatever they say.
+    pub tail: Vec<String>,
+}
+
+/// Read everything a process writes to its log. A badly damaged file can give
+/// one line for every frame, so little is kept, but every line is judged by
+/// `is_error` as it comes: a limit before that would hide what follows it. The
+/// pipe is always read to its end, or the process would block. File names in
+/// it may not be UTF-8.
+pub fn read_log(pipe: impl std::io::Read, is_error: impl Fn(&str) -> bool) -> Log {
+    const TAIL: usize = 8;
+    let mut log = Log::default();
     for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
-        if lines.len() < LIMIT {
-            lines.push(String::from_utf8_lossy(&line).trim_end().to_string());
+        let line = String::from_utf8_lossy(&line).trim_end().to_string();
+        if line.trim().is_empty() {
+            continue;
         }
+        if is_error(&line) {
+            log.errors += 1;
+            log.first_error.get_or_insert_with(|| line.clone());
+        }
+        if log.tail.len() == TAIL {
+            log.tail.remove(0);
+        }
+        log.tail.push(line);
     }
-    lines
+    log
 }
 
 /// Give a converted file the modification date of the original, so media
@@ -487,6 +507,8 @@ pub fn check_replaceable(source: &Path) -> Result<(), String> {
             "Backup already present: {}. Move or delete it before trying again.",
             backup.display()
         )),
+        // Known now, not after hours of work.
+        Some(backup) if name_too_long(&backup) => Err(name_too_long_error(source)),
         Some(_) => Ok(()),
         None => Err(tr_str("Percorso originale non valido", "Invalid original path").to_string()),
     }
@@ -496,8 +518,8 @@ pub fn check_replaceable(source: &Path) -> Result<(), String> {
 /// in its place, so that there is no moment without it; where the disk has no
 /// links the file is renamed. A backup that is already there, perhaps of
 /// another copy of the application, is never touched.
-fn set_aside(source: &Path, backup: &Path) -> std::io::Result<()> {
-    link_or_move(source, backup)
+fn set_aside(disk: &Disk, source: &Path, backup: &Path) -> Result<(), MoveError> {
+    link_or_move(disk, source, backup)
 }
 
 /// Wait until a file, or a folder's list of names, is really on the disk.
@@ -544,131 +566,138 @@ fn copy_attributes(source: &Path, output: &Path) {
     let _ = fs::set_permissions(output, metadata.permissions());
 }
 
+fn changed_meanwhile() -> std::io::Error {
+    std::io::Error::other(tr_str(
+        "il file è cambiato durante la conversione",
+        "the file changed during the conversion",
+    ))
+}
+
+fn unchanged(error: impl std::fmt::Display) -> MoveError {
+    MoveError::Failed(std::io::Error::other(crate::tr!(
+        "Originale non modificato: {error}",
+        "Original left unchanged: {error}"
+    )))
+}
+
 /// Atomically replace the original, restoring a backup on any failure.
-/// `before` is what the original looked like when its conversion started: a
-/// file that changed since then is not the one that was converted.
+/// `before` and `content` are what the original looked like when its
+/// conversion started: a file that changed since then is not the one that was
+/// converted. Returns what to tell the user. After [`MoveError::Unclear`] the
+/// new file must be kept as well.
 pub fn replace_verified_output(
     original_path: &Path,
     output: &Path,
     before: Option<FileStamp>,
+    content: Option<&Fingerprint>,
     ffprobe: &Path,
-) -> (bool, String) {
-    let source = original_path;
-    if let Err(error) = check_replaceable(source) {
-        return (false, error);
-    }
-    if before.is_none() || FileStamp::of(source) != before {
-        return (
-            false,
-            tr_str(
-                "Originale non modificato: il file è cambiato durante la conversione",
-                "Original left unchanged: the file changed during the conversion",
-            )
-            .to_string(),
-        );
+) -> Result<String, MoveError> {
+    replace_on(&DISK, original_path, output, before, content, ffprobe)
+}
+
+fn replace_on(
+    disk: &Disk,
+    source: &Path,
+    output: &Path,
+    before: Option<FileStamp>,
+    content: Option<&Fingerprint>,
+    ffprobe: &Path,
+) -> Result<String, MoveError> {
+    check_replaceable(source).map_err(std::io::Error::other)?;
+    let same = |path: &Path| {
+        before.is_some()
+            && FileStamp::of(path) == before
+            && content.is_some_and(|content| content.is_at(path))
+    };
+    if !same(source) {
+        return Err(unchanged(changed_meanwhile()));
     }
     let backup = backup_path(source).expect("checked above");
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
     // Before anything moves, the new file has to be on the disk for good.
-    if let Err(error) = sync(output) {
-        return (
-            false,
-            crate::tr!(
-                "Originale non modificato: {error}",
-                "Original left unchanged: {error}"
-            ),
-        );
-    }
+    sync(output).map_err(unchanged)?;
+    let new = Fingerprint::of(output).map_err(unchanged)?;
     copy_attributes(source, output);
     // Only a backup made here may be put back or deleted.
-    let mut set = false;
+    match set_aside(disk, source, &backup) {
+        Err(MoveError::Failed(error)) => return Err(unchanged(error)),
+        result => result?,
+    }
+    // What the backup holds: a file saved over the original a moment ago too.
+    let held = Fingerprint::of(&backup).map_err(|error| unclear(error, source, &backup))?;
     let result = (|| -> Result<(), String> {
-        set_aside(source, &backup).map_err(|error| error.to_string())?;
-        set = true;
-        if FileStamp::of(&backup) != before {
-            return Err(tr_str(
-                "il file è cambiato durante la conversione",
-                "the file changed during the conversion",
-            )
-            .to_string());
+        if !same(&backup) {
+            return Err(changed_meanwhile().to_string());
         }
         // On failure the backup goes back in place below.
-        fs::rename(output, source).map_err(|error| error.to_string())?;
+        let moved = (disk.rename)(output, source);
+        // The answer can be lost, and be about a file of someone else: what
+        // counts is what is there.
+        if !new.is_at(source) {
+            return Err(match moved {
+                Err(error) => error.to_string(),
+                Ok(()) => tr_str(
+                    "il nuovo file non è al suo posto",
+                    "the new file is not in its place",
+                )
+                .to_string(),
+            });
+        }
         let _ = sync(parent);
         let final_info = probe_video(source, parent, ffprobe, None).map_err(|_| {
-            crate::i18n::tr_str("Controllo finale interrotto", "Final check interrupted")
-                .to_string()
+            tr_str("Controllo finale interrotto", "Final check interrupted").to_string()
         })?;
         if final_info.category != crate::scanner::Category::Compatible {
             return Err(final_info.error.unwrap_or_else(|| {
-                crate::i18n::tr_str(
+                tr_str(
                     "Controllo finale del codec non riuscito",
                     "Final codec check failed",
                 )
                 .to_string()
             }));
         }
-        fs::remove_file(&backup).map_err(|error| error.to_string())?;
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => (
-            true,
-            crate::i18n::tr_str(
-                "Originale sostituito dopo verifica completa",
-                "Original replaced after full verification",
-            )
-            .to_string(),
-        ),
-        Err(error) => {
-            if set && backup.exists() {
-                match restore_backup(&backup, source) {
-                    Ok(()) => (
-                        false,
-                        crate::tr!(
-                            "Originale non modificato: {error}",
-                            "Original left unchanged: {error}"
-                        ),
-                    ),
-                    Err(restore_error) => (
-                        false,
-                        crate::tr!(
-                            "{error}. Ripristino non riuscito: {restore_error}. Backup: {}",
-                            "{error}. Restore failed: {restore_error}. Backup: {}",
-                            backup.display()
-                        ),
-                    ),
-                }
-            } else if !source.exists() {
-                // A network share that no longer answers, most likely.
-                (
-                    false,
-                    crate::tr!(
-                        "{error}. L’originale non si trova: cercalo come {}",
-                        "{error}. The original cannot be found: look for it as {}",
-                        backup.display()
-                    ),
-                )
-            } else {
-                (
-                    false,
-                    crate::tr!(
-                        "Originale non modificato: {error}",
-                        "Original left unchanged: {error}"
-                    ),
-                )
-            }
+        match fs::remove_file(&backup) {
+            Err(error) if !is_gone(&backup) => Err(error.to_string()),
+            _ => Ok(()),
         }
+    })();
+    let Err(error) = result else {
+        return Ok(tr_str(
+            "Originale sostituito dopo verifica completa",
+            "Original replaced after full verification",
+        )
+        .to_string());
+    };
+    // The backup goes over nothing but the original itself or the new file,
+    // and only while it is the file that was set aside.
+    let free = is_gone(source) || held.is_at(source) || new.is_at(source);
+    if !free || !held.is_at(&backup) {
+        return Err(unclear(error, source, &backup));
+    }
+    match restore_backup(disk, &backup, source, &held) {
+        Ok(()) => Err(unchanged(error)),
+        Err(restore_error) => Err(MoveError::Unclear(crate::tr!(
+            "{error}. Ripristino non riuscito: {restore_error}. Backup: {}",
+            "{error}. Restore failed: {restore_error}. Backup: {}",
+            backup.display()
+        ))),
     }
 }
 
 /// Put the backup back in place, over the failed output if it is there.
-fn restore_backup(backup: &Path, source: &Path) -> std::io::Result<()> {
-    fs::rename(backup, source)?;
+fn restore_backup(
+    disk: &Disk,
+    backup: &Path,
+    source: &Path,
+    held: &Fingerprint,
+) -> std::io::Result<()> {
+    let moved = (disk.rename)(backup, source);
+    if !held.is_at(source) {
+        return Err(moved.err().unwrap_or_else(changed_meanwhile));
+    }
     // Renaming one link over another of the same file does nothing on Unix:
     // the original is in its place, only the second name is left.
-    if source.exists() && backup.exists() {
+    if !is_gone(backup) {
         fs::remove_file(backup)?;
     }
     Ok(())
@@ -708,10 +737,15 @@ mod tests {
     /// An original and its conversion, and the outcome of the replacement.
     /// ffprobe is missing, so the final check always fails.
     fn replace(directory: &Path, before: Option<FileStamp>) -> (bool, String) {
+        let content = Fingerprint::of(&directory.join("one.mkv")).ok();
         let original = directory.join("one.mkv");
         let output = directory.join("one.h265.partial.mkv");
         fs::write(&output, b"converted").unwrap();
-        replace_verified_output(&original, &output, before, Path::new("/missing/ffprobe"))
+        let missing = Path::new("/missing/ffprobe");
+        match replace_verified_output(&original, &output, before, content.as_ref(), missing) {
+            Ok(message) => (true, message),
+            Err(error) => (false, error.to_string()),
+        }
     }
 
     #[test]
@@ -778,7 +812,9 @@ mod tests {
         fs::write(&original, b"original").unwrap();
         fs::write(&backup, b"of another program").unwrap();
         // Between the check and the move.
-        let error = set_aside(&original, &backup).unwrap_err();
+        let MoveError::Failed(error) = set_aside(&DISK, &original, &backup).unwrap_err() else {
+            panic!("it is known that nothing moved");
+        };
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&backup).unwrap(), b"of another program");
         assert_eq!(fs::read(&original).unwrap(), b"original");
@@ -802,9 +838,9 @@ mod tests {
     #[test]
     fn replacing_a_path_without_a_file_name_is_refused() {
         let missing = Path::new("/missing");
-        let (replaced, _) =
-            replace_verified_output(Path::new("/"), Path::new("/tmp/x"), None, missing);
-        assert!(!replaced);
+        let replaced =
+            replace_verified_output(Path::new("/"), Path::new("/tmp/x"), None, None, missing);
+        assert!(replaced.is_err());
     }
 
     #[test]
@@ -840,10 +876,153 @@ mod tests {
             "[matroska,webm @ 0x2] Unsupported encoding type",
             "[h264 @ 0x3] error while decoding MB 1 2",
             "x265 [warning]: something",
-        ]
-        .map(String::from);
-        let errors = source_errors(&log);
-        assert_eq!(errors.len(), 2, "{errors:?}");
-        assert!(errors[0].contains("Unsupported"));
+        ];
+        let log = read_log(log.join("\n").as_bytes(), is_source_error);
+        assert_eq!(log.errors, 2, "{log:?}");
+        assert!(log.first_error.unwrap().contains("Unsupported"));
+        // Not even after more messages than anyone would keep.
+        let long = "x265 [warning]: something\n".repeat(2000) + "[h264 @ 0x3] error";
+        let log = read_log(long.as_bytes(), is_source_error);
+        assert_eq!((log.errors, log.tail.len()), (1, 8));
+    }
+
+    /// What the check makes of a decoder that says `log` and ends well.
+    #[cfg(unix)]
+    fn decode_with(log: &str) -> Result<Option<u64>, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch(&format!("decode-{}", log.len()));
+        fs::write(directory.join("log"), log).unwrap();
+        let tool = directory.join("ffmpeg");
+        let script = "#!/bin/sh\necho frame=1100\ncat \"${0%/*}/log\" >&2\n";
+        fs::write(&tool, script).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let streams = crate::streams::parse_streams(
+            r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"}]}"#,
+        );
+        let streams = streams.unwrap();
+        let result = decode_everything(Path::new("/x"), &streams, &tool, None, &mut |_| {});
+        let _ = fs::remove_dir_all(&directory);
+        result
+    }
+
+    #[cfg(unix)]
+    const TWICE: &str = "[null @ 0x1f] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 40 >= 40\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decoding_error_is_seen_after_any_number_of_permitted_messages() {
+        assert_eq!(decode_with(&TWICE.repeat(540)), Ok(Some(1100)));
+        let error = "[hevc @ 0x2] Too many default refs in PPS: 33/33.";
+        let result = decode_with(&(TWICE.repeat(540) + error));
+        assert!(result.unwrap_err().contains(error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_two_equal_times_of_the_video_are_permitted() {
+        assert!(decode_with(TWICE).is_ok());
+        for (from, to) in [
+            ("40 >= 40", "40 >= 20"),
+            ("40 >= 40", "20 >= 40"),
+            ("40 >= 40", "40 >= 40 and more"),
+            ("40 >= 40", "NOPTS >= NOPTS"),
+            ("stream 0", "stream 1"),
+            ("[null @", "[mp4 @"),
+            ("0x1f]", "0x1f] [hevc @ 0x2]"),
+        ] {
+            assert!(decode_with(&TWICE.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_the_same_size_and_date_is_told_apart() {
+        let directory = scratch("twin");
+        let original = directory.join("one.mkv");
+        let output = directory.join("out.mkv");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&output, b"converted").unwrap();
+        let before = FileStamp::of(&original).unwrap();
+        let content = Fingerprint::of(&original).unwrap();
+        fs::write(&original, b"another!").unwrap();
+        let file = fs::File::options().write(true).open(&original).unwrap();
+        file.set_modified(before.modified.unwrap()).unwrap();
+        assert_eq!(FileStamp::of(&original), Some(before));
+        for content in [Some(&content), None] {
+            let missing = Path::new("/missing/ffprobe");
+            let result =
+                replace_verified_output(&original, &output, Some(before), content, missing);
+            assert!(result.unwrap_err().to_string().contains("cambiato"));
+        }
+        assert_eq!(fs::read(&original).unwrap(), b"another!");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A share without links, where `rename` is what the test says.
+    fn on_a_share(
+        directory: &Path,
+        rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<String, MoveError> {
+        let original = directory.join("one.mkv");
+        let output = directory.join("out.mkv");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&output, b"converted").unwrap();
+        let disk = Disk {
+            link: &|_, _| Err(std::io::ErrorKind::Unsupported.into()),
+            rename,
+        };
+        let before = FileStamp::of(&original);
+        let content = Fingerprint::of(&original).ok();
+        let missing = Path::new("/missing/ffprobe");
+        replace_on(&disk, &original, &output, before, content.as_ref(), missing)
+    }
+
+    #[test]
+    fn answers_lost_by_a_share_do_not_lose_the_original() {
+        let directory = scratch("share-lost");
+        // Every move is done and reported as failed. The final check fails
+        // too (no ffprobe), so the original has to come back.
+        let result = on_a_share(&directory, &|from, to| {
+            fs::rename(from, to)?;
+            Err(std::io::ErrorKind::TimedOut.into())
+        });
+        assert!(matches!(result, Err(MoveError::Failed(_))), "{result:?}");
+        assert_eq!(fs::read(directory.join("one.mkv")).unwrap(), b"original");
+        assert!(!directory.join("one.mkv.fotogramma-backup").exists());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_backup_never_goes_over_a_file_of_someone_else() {
+        let directory = scratch("share-foreign");
+        let source = directory.join("one.mkv");
+        let result = on_a_share(&directory, &|from, to| {
+            if from.ends_with("out.mkv") {
+                // Another program saves a film there, and the move fails.
+                fs::write(to, b"a film of someone else")?;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            fs::rename(from, to)
+        });
+        let Err(MoveError::Unclear(message)) = result else {
+            panic!("{result:?}");
+        };
+        let backup = directory.join("one.mkv.fotogramma-backup");
+        for path in [&source, &backup] {
+            assert!(message.contains(&path.display().to_string()), "{message}");
+        }
+        assert_eq!(fs::read(&source).unwrap(), b"a film of someone else");
+        assert_eq!(fs::read(&backup).unwrap(), b"original");
+        assert_eq!(fs::read(directory.join("out.mkv")).unwrap(), b"converted");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_name_without_room_for_the_backup_is_refused_beforehand() {
+        let directory = scratch("long-backup");
+        let original = directory.join("n".repeat(240) + ".mkv");
+        fs::write(&original, b"original").unwrap();
+        let error = check_replaceable(&original).unwrap_err();
+        assert!(error.contains("troppo lungo"), "{error}");
+        let _ = fs::remove_dir_all(&directory);
     }
 }
